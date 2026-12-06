@@ -1,0 +1,1050 @@
+```markdown
+# Bounty Apparel Systems Integration Reference
+
+> **Operational reference for configuring ReturnGO, ParcelNinja, and Freshdesk**
+>
+> Covers: **Diesel**, **Jeep Apparel**, and **Reebok**  
+> Source repositories: `RGOPSDashboard_Bounty`, `ParcelNinja`, `fd-activity-dash`
+
+## 1. Scope and Architecture
+
+This integration is a multi-store operations stack:
+
+- **ReturnGO**: manages RMAs, customers, reasons, resolutions, comments, and status updates.
+- **ParcelNinja**: manages warehouse inbounds, stock movements, outbounds, waybills, and delivery events.
+- **Freshdesk**: provides support tickets, agents, groups, conversations, and ticket status operations.
+
+The unified store keys are:
+
+| Store | Application key | ReturnGO Shopify domain | Freshdesk group ID |
+|---|---|---|---|
+| Diesel | `diesel` | `diesel-dev-south-africa.myshopify.com` | `24000009010` |
+| Jeep Apparel | `jeep` | `jeep-apparel-dev-south-africa.myshopify.com` | `24000009038` |
+| Reebok | `reebok` | `reebok-dev-south-africa.myshopify.com` | `24000009035` |
+
+---
+
+## 2. Shared Configuration Principles
+
+1. Store secrets in environment variables or a cloud secret manager.
+2. Never commit credentials or API keys to Git.
+3. Store URL domains and store IDs without hardcoding credentials.
+4. Use each store's own ParcelNinja username, password, and store ID.
+5. Rejection of `401`, `403`, or `404` responses must trigger a domain or configuration fallback where the implementation supports it.
+6. Treat `429` responses as rate-limit signals and pause before retrying.
+7. Cache data only briefly and preserve a snapshot fallback for outages.
+8. Strip personal customer information before sending operational data to AI services.
+9. Preserve source records in a local or managed database for reconciliation.
+
+---
+
+# 3. ReturnGO Setup
+
+## 3.1 Base Configuration
+
+- Base URL: `https://api.returngo.ai`
+- Environment variable: `RETURNGO_API_KEY`
+- Required headers:
+  - `x-api-key`
+  - `x-shop-name`
+  - `accept: application/json`
+  - `Content-Type: application/json` for JSON writes
+
+Example:
+
+```http
+GET /rmas?pagesize=100&status=Pending,Approved,Received,Validated,Done&rma_updated_at=gte:2026-12-01T00:00:00Z
+x-api-key: <RETURNGO_API_KEY>
+x-shop-name: diesel-dev-south-africa.myshopify.com
+accept: application/json
+```
+
+## 3.2 Store Mapping
+
+| Store key | Display name | `x-shop-name` |
+|---|---|---|
+| `diesel` | Diesel | `diesel-dev-south-africa.myshopify.com` |
+| `jeep` | Jeep Apparel | `jeep-apparel-dev-south-africa.myshopify.com` |
+| `reebok` | Reebok | `reebok-dev-south-africa.myshopify.com` |
+
+## 3.3 Environment Variables
+
+```env
+RETURNGO_API_KEY=
+
+PN_DIESEL_USERNAME=
+PN_DIESEL_PASSWORD=
+PN_DIESEL_STORE_ID=
+
+PN_JEEP_USERNAME=
+PN_JEEP_PASSWORD=
+PN_JEEP_STORE_ID=
+
+PN_REEBOK_USERNAME=
+PN_REEBOK_PASSWORD=
+PN_REEBOK_STORE_ID=
+
+PARCELNINJA_WEBHOOK_SECRET=
+```
+
+## 3.4 Read Endpoints
+
+### Health check
+
+```http
+GET /rmas?pagesize=1
+```
+
+Use:
+
+- `x-api-key`
+- `x-shop-name`
+- `accept: application/json`
+
+### RMA list
+
+```http
+GET /rmas?pagesize=100&status=<comma-separated statuses>&rma_updated_at=gte:<ISO timestamp>&cursor=<cursor>
+```
+
+Parameters:
+
+| Parameter | Required | Description |
+|---|---|---|
+| `pagesize` | Yes | Number of records per page. The implementation uses `100`. |
+| `status` | No | Comma-separated statuses. |
+| `rma_updated_at` | No | Filter for updates at or after an ISO-8601 timestamp. |
+| `cursor` | Pagination | Returned by the API as `next_cursor`. |
+
+Default statuses:
+
+```text
+Pending, Approved, Received, Validated, Done
+```
+
+Response fields:
+
+- `rmas`
+- `next_cursor`
+
+Example:
+
+```json
+{
+  "rmas": [],
+  "next_cursor": ""
+}
+```
+
+### RMA detail
+
+```http
+GET /rma/<rma_id>
+```
+
+Example:
+
+```http
+GET /rma/12253850
+```
+
+Headers:
+
+```http
+x-api-key: <RETURNGO_API_KEY>
+x-shop-name: diesel-dev-south-africa.myshopify.com
+accept: application/json
+```
+
+## 3.5 Write Endpoints
+
+### Add comment
+
+```http
+POST /rma/<rma_id>/comment
+Content-Type: application/json
+```
+
+Body:
+
+```json
+{
+  "htmlText": "<p>Comment text</p>"
+}
+```
+
+### Update RMA status
+
+```http
+PUT /rma/<rma_id>
+Content-Type: application/json
+```
+
+Body:
+
+```json
+{
+  "status": "<ReturnGO status>"
+}
+```
+
+### Update shipment
+
+```http
+PUT /shipment/<shipment_id>
+Content-Type: application/json
+```
+
+The implementation accepts an arbitrary payload object. Confirm the current fields with the ReturnGO account API documentation before production use.
+
+## 3.6 Important RMA Fields
+
+| Field/category | Common fields |
+|---|---|
+| RMA summary | `rmaId`, `id`, `status`, `createdAt`, `updatedAt`, `lastUpdated`, `order_name` |
+| Customer | `customer_name`, `customerDetails`, `userDetails`, `userFirstName`, `userLastName` |
+| Shipment | `tracking_number`, `tracking_status`, `waybill`, `shipments`, `customerAddress` |
+| Items | `items`, `productName`, `productTitle`, `fullName`, `title`, `name`, `sku` |
+| Resolution | `resolutionType`, `resolution_details`, `transactions`, `status` |
+| Reasons | `returnReason`, `returnReason1`, `return_reason_1`, `reason`, `return_reason_2` |
+| Comments/events | `comments`, `events`, `eventName`, `eventDate`, `triggeredBy` |
+| Warehouse | `inbound_status`, `client_id`, `clientId`, `inbound_ref` |
+
+Customer name lookup should use fallbacks in this order:
+
+1. `rmaSummary.userDetails.userFirstName` and `.userLastName`
+2. `customerDetails`
+3. `shipments[0].customerAddress.name`
+4. Other customer name fields supported by the detail payload
+
+## 3.7 Shopify Domain Resolution
+
+Because some accounts contain multiple domain variants, try domains in this order:
+
+1. Resolved domain already saved in memory
+2. The configured domain
+3. `<base>-dev-south-africa.myshopify.com`
+4. `<base>-south-africa.myshopify.com`
+5. `<base>.myshopify.com`
+6. `<base>-za.myshopify.com`
+
+Stop immediately on `429` and do not switch domains during a quota cooldown.
+
+## 3.8 ReturnGO Rate Limits
+
+The implementation:
+
+- Allows approximately 5 requests per second.
+- Allows 2,000 requests per day.
+- Paces starts at roughly 235 ms intervals.
+- Limits concurrent calls to 4.
+- Retries transient `500` and timeout responses once after an 800–1,200 ms delay.
+- Reuses live and SQLite snapshots when possible.
+- Caches RMA details for 15 minutes.
+
+On `429`:
+
+- Read `Retry-After` if supplied.
+- Otherwise use a conservative 45-second cooldown.
+- Do not perform unnecessary domain retries.
+
+## 3.9 RMA Statuses
+
+Common statuses:
+
+```text
+Pending
+Approved
+Received
+Validated
+Done
+Credited
+Resolved
+Completed
+Rejected
+Cancelled
+Canceled
+```
+
+Terminal statuses for snapshot reuse:
+
+```text
+Done
+Credited
+Resolved
+Completed
+Rejected
+Cancelled
+Canceled
+```
+
+---
+
+# 4. ParcelNinja Setup
+
+## 4.1 Base Configuration
+
+- Store API base: `https://storeapi.parcelninja.com/api/v1`
+- Optimise API base, if used: `https://optimise.parcelninja.com/api/v2`
+- Authentication: HTTP Basic Auth
+- Username/password variables
+- Required store header: `X-Store-Id`
+- Data format: JSON
+- Request timeout: 8–12 seconds is appropriate
+- Maximum search workers: 6–8
+
+Example:
+
+```http
+GET /api/v1/inbounds
+Authorization: Basic <base64(username:password)>
+Accept: application/json
+X-Store-Id: <store-id>
+```
+
+## 4.2 Store Credentials
+
+| Store | Store ID | Username variable | Password variable |
+|---|---|---|---|
+| Diesel | `7b0fb2ac-51bd-47ea-847e-cfb1584b4aa2` | `DIESEL_WAREHOUSE_API_USERNAME` or `PN_DIESEL_USERNAME` | `DIESEL_WAREHOUSE_API_PASSWORD` or `PN_DIESEL_PASSWORD` |
+| Jeep Apparel | `80f123d6-f9de-45b9-938c-61c0a358f205` | `JEEP_APPAREL_WAREHOUSE_API_USERNAME` or `PN_JEEP_USERNAME` | `JEEP_APPAREL_WAREHOUSE_API_PASSWORD` or `PN_JEEP_PASSWORD` |
+| Reebok | `963f57af-6f46-4d6d-b07c-dc4aa684cdfa` | `REEBOK_WAREHOUSE_API_USERNAME` or `PN_REEBOK_USERNAME` | `REEBOK_WAREHOUSE_API_PASSWORD` or `PN_REEBOK_PASSWORD` |
+
+Important: The Reebok credentials may fall back to Diesel credentials in an older dashboard implementation. Remove that fallback unless the two accounts are intentionally identical.
+
+## 4.3 Environment Variables
+
+```env
+PARCELNINJA_BASE_URL=https://storeapi.parcelninja.com/api/v1
+PARCELNINJA_OPTIMISE_BASE_URL=https://optimise.parcelninja.com/api/v2
+PARCELNINJA_USERNAME=
+PARCELNINJA_PASSWORD=
+PARCELNINJA_STOREID=
+PARCELNINJA_GLOBAL_SEARCH_ENDPOINT=
+PN_REQUEST_TIMEOUT=8
+PN_MAX_WORKERS=8
+
+DIESEL_WAREHOUSE_STORE_ID=7b0fb2ac-51bd-47ea-847e-cfb1584b4aa2
+DIESEL_WAREHOUSE_API_USERNAME=
+DIESEL_WAREHOUSE_API_PASSWORD=
+
+JEEP_APPAREL_WAREHOUSE_STORE_ID=80f123d6-f9de-45b9-938c-61c0a358f205
+JEEP_APPAREL_WAREHOUSE_API_USERNAME=
+JEEP_APPAREL_WAREHOUSE_API_PASSWORD=
+
+REEBOK_WAREHOUSE_STORE_ID=963f57af-6f46-4d6d-b07c-dc4aa684cdfa
+REEBOK_WAREHOUSE_API_USERNAME=
+REEBOK_WAREHOUSE_API_PASSWORD=
+```
+
+## 4.4 Read Endpoints
+
+### Inbounds
+
+```http
+GET /inbounds
+```
+
+Query parameters:
+
+| Parameter | Description |
+|---|---|
+| `pageSize` | Records per page |
+| `page` | Page number |
+| `startDate` | Start date in `YYYYMMDD` |
+| `endDate` | End date in `YYYYMMDD` |
+| `col` | Sort column |
+| `colOrder` | Sort direction |
+| `storeId` | Store ID where required |
+| `receivingReference` | Inbound/receiving reference |
+
+Example:
+
+```http
+GET /inbounds?pageSize=300&page=1&startDate=20261120&endDate=20261204&col=4&colOrder=desc
+X-Store-Id: 7b0fb2ac-51bd-47ea-847e-cfb1584b4aa2
+Authorization: Basic <credentials>
+Accept: application/json
+```
+
+### Outbounds
+
+```http
+GET /outbounds
+```
+
+Useful parameters:
+
+| Parameter | Description |
+|---|---|
+| `startDate` | `YYYYMMDD` |
+| `endDate` | `YYYYMMDD` |
+| `orderBy` | `createDate` or another supported field |
+| `orderDirection` | `asc` or `desc` |
+| `pageSize` | Records per page |
+| `page` | Page number |
+| `clientReference` | Client reference lookup |
+| `reference` | External/reference lookup |
+| `filter` | Status category filter |
+
+Outbounds filter values:
+
+| Value | Meaning |
+|---|---|
+| `1` | Delivered/Collect |
+| `2` | Processing |
+| `3` | Awaiting Stock |
+| `4` | En route with courier |
+
+### Single outbound
+
+```http
+GET /outbounds/<outbound_id>
+```
+
+### Outbound events
+
+```http
+GET /outbounds/<outbound_id>/events
+```
+
+The events endpoint is one of the richest sources of tracking and external reference data.
+
+### Waybill/tracking lookup
+
+```http
+GET /tracking/<waybill_or_reference>
+```
+
+Depending on the account/API version, an optimise endpoint may also expose:
+
+```http
+GET /tracking/<reference>
+```
+
+### Reference search patterns
+
+| Prefix | Likely type |
+|---|---|
+| `SHP-` | Shipment/outbound |
+| `PNJ-` | ParcelNinja/client reference |
+| `OB-` | Outbound |
+| `RO-` | Receiving/inbound |
+| `IB-` | Inbound |
+| `OPT-` | Optimise tracking |
+| `WAY-` | Waybill |
+
+Detection is advisory. Always validate against live fields.
+
+### Inventory
+
+Where supported:
+
+```http
+GET /inventory
+```
+
+Useful fields:
+
+- `sku`
+- `itemNo`
+- `productSku`
+- `available`
+- `allocated`
+- `unsellable`
+- `expiryDate`
+- `batchNumber`
+
+## 4.5 Create Inbound
+
+```http
+POST /inbounds
+Content-Type: application/json
+X-Store-Id: <store-id>
+Authorization: Basic <credentials>
+```
+
+Example body:
+
+```json
+{
+  "clientId": "PO-456789",
+  "typeId": 1,
+  "deliveryInfo": {
+    "customer": "Supplier Name",
+    "estimatedArrivalDate": "20261231"
+  },
+  "items": [
+    {
+      "itemNo": "SKU123",
+      "name": "Product Name",
+      "qty": 2,
+      "costPrice": 12.50,
+      "barcode": "1234567890",
+      "captureSerial": false,
+      "captureExpiry": false
+    }
+  ]
+}
+```
+
+Return headers may include:
+
+- `x-parcelninja-inbound-id`
+- `x-request-id`
+
+## 4.6 Create/Update Outbound
+
+```http
+POST /outbounds
+```
+
+A typical outbound body includes:
+
+```json
+{
+  "clientId": "CO-00001",
+  "typeId": 2,
+  "deliveryInfo": {
+    "customer": "John Doe",
+    "contactNo": "0123456789",
+    "addressLine1": "Address line",
+    "addressLine2": "",
+    "suburb": "Suburb",
+    "postalCode": "0000"
+  },
+  "items": [
+    {
+      "itemNo": "SKU123",
+      "name": "Product Name",
+      "qty": 1
+    }
+  ]
+}
+```
+
+Confirm exact mandatory fields for the active ParcelNinja account.
+
+## 4.7 Inbound Status Codes
+
+| Code | Label |
+|---|---|
+| `0` | New |
+| `200` | Awaiting Arrival |
+| `201` | Arrived at Warehouse |
+| `202` | Being Processed |
+| `203` | Processing Complete |
+| `204` | Complete — Variance |
+
+Additional outbound status codes from repository mappings:
+
+| Code | Label |
+|---|---|
+| `240` | Awaiting stock |
+| `241` | Ready to be picked |
+| `243` | Awaiting courier pickup |
+| `244` | Dispatched with courier |
+| `245` | Delivered |
+| `246` | Awaiting collection |
+| `247` | Collected |
+| `280` | Unable to deliver |
+| `282` | Order on hold |
+| `290` | In picking queue |
+| `291` | In packing queue |
+| `300` | Scheduled for delivery |
+| `390` | Unsuccessful / Returned to sender |
+
+## 4.8 Important Fields
+
+### Inbound fields
+
+- `id`
+- `inboundId`
+- `clientId`
+- `reference`
+- `receivingReference`
+- `supplier`
+- `statusId`
+- `status.code`
+- `status.description`
+- `receivedAt`
+- `createDate`
+- `items`
+- `items[].itemNo`
+- `items[].name`
+- `items[].qty`
+- `items[].expectedQuantity`
+- `sourceOrderId`
+
+### Outbound fields
+
+- `id`
+- `outboundId`
+- `clientId`
+- `reference`
+- `trackingReference`
+- `trackingNumber`
+- `waybill`
+- `channelId`
+- `sourceOrderId`
+- `deliveryInfo`
+- `customer`
+- `recipient`
+- `courier`
+- `deliveryService`
+- `status.code`
+- `status.description`
+- `items`
+- `documents`
+
+## 4.9 Callback/Webhook Hooks
+
+Create callback:
+
+```http
+POST /hooks
+Authorization: Basic <credentials>
+Content-Type: application/json
+```
+
+Body:
+
+```json
+{
+  "hookUrl": "https://example.com/parcelninja/webhook"
+}
+```
+
+Retrieve callback:
+
+```http
+GET /hooks/<getCallback>
+```
+
+For the dashboard, configure:
+
+```env
+PARCELNINJA_WEBHOOK_SECRET=<shared-secret>
+```
+
+Verify incoming webhook signatures/secrets with constant-time comparison. Reject missing or invalid secrets.
+
+## 4.10 Pagination and Resilience
+
+Recommended fetch sequence:
+
+1. Fetch `/inbounds` or `/outbounds` for list-level records.
+2. Drill into `/outbounds/<id>/events` for rich event data.
+3. Drill into tracking or detail endpoints for waybills and delivery status.
+4. Stop pagination when a page is shorter than the requested page size.
+5. Cap pagination to avoid runaway calls.
+6. Use a 5-minute live cache.
+7. Fall back to SQLite snapshots when live calls fail.
+8. Degrade from 300-page or 300-row requests to 150-row pages.
+9. Degrade to a 30-day window when a longer query fails.
+
+---
+
+# 5. Freshdesk Setup
+
+## 5.1 Base Configuration
+
+- Freshdesk domain: `ecomplete.freshdesk.com`
+- API base:
+  - Direct: `https://<domain>/api/v2`
+  - Proxy: `/api/freshdesk/v2`
+
+Required credential:
+
+```env
+FRESHDESK_DOMAIN=ecomplete.freshdesk.com
+FRESHDESK_API_KEY=
+```
+
+Freshdesk Basic Auth:
+
+```text
+Authorization: Basic base64(<API_KEY>:X)
+```
+
+The `X` is the password placeholder used in repository implementations.
+
+## 5.2 Direct Mode
+
+Headers:
+
+```http
+Accept: application/json
+Authorization: Basic <base64(apiKey:X)>
+Content-Type: application/json
+```
+
+Example:
+
+```http
+GET https://ecomplete.freshdesk.com/api/v2/agents/me
+```
+
+## 5.3 Proxy Mode
+
+Frontend URL:
+
+```text
+/api/freshdesk/v2/...
+```
+
+Custom headers:
+
+```http
+x-freshdesk-api-key: <API_KEY>
+x-freshdesk-domain: ecomplete.freshdesk.com
+```
+
+Proxy route forwards to:
+
+```text
+https://<domain>/api/v2/...
+```
+
+Proxy behavior:
+
+- Uses `FRESHDESK_API_KEY` when no custom key is supplied.
+- Uses `FRESHDESK_DOMAIN` when no custom domain is supplied.
+- Applies 15-second upstream timeout.
+- Forwards GET, POST, PUT, and PATCH bodies.
+- Rejects HTML responses that indicate routing or login failures.
+
+## 5.4 Store Group Mapping
+
+| Store | Freshdesk group ID |
+|---|---|
+| Diesel | `24000009010` |
+| Jeep Apparel | `24000009038` |
+| Reebok | `24000009035` |
+
+The dashboard also supports consolidated lookup:
+
+- Consolidated Bounty group ID: `999999999`
+- This is an application-side synthetic group and may not exist in Freshdesk.
+
+## 5.5 Endpoint Reference
+
+### Validate authenticated agent
+
+```http
+GET /api/v2/agents/me
+```
+
+### Get current agent
+
+```http
+GET /api/v2/agents/me
+```
+
+### List agents
+
+```http
+GET /api/v2/agents?page=1&per_page=100
+```
+
+### List groups
+
+```http
+GET /api/v2/groups?page=1&per_page=100
+```
+
+### List ticket fields
+
+```http
+GET /api/v2/ticket_fields
+```
+
+### Tickets by update period
+
+```http
+GET /api/v2/tickets?updated_since=<ISO timestamp>&include=description,stats,requester&order_by=updated_at&order_type=asc&page=1&per_page=100
+```
+
+`fromDate` is converted to a UTC ISO value and the `Z` suffix is retained.
+
+### Single ticket
+
+```http
+GET /api/v2/tickets/<ticket_id>?include=stats,requester
+```
+
+### Conversations
+
+```http
+GET /api/v2/tickets/<ticket_id>/conversations
+```
+
+### Search tickets
+
+Use Freshdesk search endpoints only where account permissions allow:
+
+```text
+/api/v2/search/tickets?query="<query>"
+```
+
+Search pagination is normally 30 results per page, with an implementation cap of 10 pages.
+
+## 5.6 Ticket Statuses
+
+| ID | Status |
+|---|---|
+| `2` | Open |
+| `3` | Pending |
+| `4` | Resolved |
+| `5` | Closed |
+| `6` | Waiting on Customer |
+| `7` | Waiting on Third Party |
+
+## 5.7 Ticket Update
+
+### Update ticket status
+
+```http
+PUT /api/v2/tickets/<ticket_id>
+Content-Type: application/json
+```
+
+Body:
+
+```json
+{
+  "status": 5
+}
+```
+
+Backend routes in the repository include:
+
+```text
+POST /api/tickets/handle-closed-status
+POST /api/tickets/:id/handle-closed-status
+POST /api/freshdesk/webhook/ticket-closed
+POST /api/webhooks/freshdesk/ticket-closed
+PUT  /api/tickets/:id/status
+POST /api/tickets/:id/verify-closed
+POST /api/tickets/:id/verify-closed
+```
+
+## 5.8 Closed-Ticket Verification
+
+A closed-ticket operation should:
+
+1. Update the status to `5`.
+2. Verify the resulting status from Freshdesk.
+3. Check ticket assignment reconciliation.
+4. Force verification if the first response is stale or incomplete.
+5. Return both the updated ticket and assignment/sync result.
+6. Reconcile against the actor agent ID when supplied.
+
+Example request body:
+
+```json
+{
+  "ticketId": 887974,
+  "status": 5,
+  "actorAgentId": 456,
+  "setClosedStatus": true,
+  "force": true
+}
+```
+
+## 5.9 Ticket Fields
+
+Common fields:
+
+- `id`
+- `subject`
+- `description`
+- `status`
+- `type`
+- `priority`
+- `source`
+- `requester_id`
+- `responder_id`
+- `group_id`
+- `created_at`
+- `updated_at`
+- `due_by`
+- `fr_escalated`
+- `tags`
+- `custom_fields`
+- `stats`
+- `requester`
+
+Conversation fields:
+
+- `id`
+- `ticket_id`
+- `incoming`
+- `body`
+- `body_text`
+- `private`
+- `user_id`
+- `created_at`
+- `updated_at`
+- `source`
+- `attachments`
+
+Agent fields:
+
+- `id`
+- `name`
+- `email`
+- `active`
+- `job_title`
+- `ticket_scope`
+- `group_ids`
+- `available`
+- `occasional`
+
+Group fields:
+
+- `id`
+- `name`
+- `description`
+- `agent_ids`
+
+## 5.10 Freshdesk Pagination
+
+- List endpoints: 100 records per page.
+- Search endpoints: 30 records per page.
+- Search API maximum: 10 pages in the dashboard implementation.
+- Stop list pagination when the returned page contains fewer than 100 records.
+- Stop after no data or a non-successful response.
+- Cap general list pagination at 300 pages.
+
+## 5.11 Freshdesk Error Handling
+
+| Status | Meaning | Action |
+|---|---|---|
+| `401` | Invalid or missing API key | Re-enter key and verify Basic Auth format. |
+| `403` | Permission denied | Verify agent permissions and endpoint access. |
+| `404` | Endpoint or resource missing | Verify domain, API version, ticket ID, and proxy route. |
+| `429` | Rate limit exceeded | Pause and retry with backoff. |
+| `500/502/503/504` | Upstream failure | Retry later and check proxy/upstream health. |
+| HTML response | Routing/login page or invalid upstream | Block data processing and inspect endpoint/domain. |
+
+---
+
+# 6. Cross-System Reference
+
+## 6.1 Lookup Identifiers
+
+| Identifier | System | Field |
+|---|---|---|
+| RMA ID | ReturnGO | `rmaId` / `id` |
+| Order number | Shopify/ReturnGO | `order_name` |
+| Tracking number | ParcelNinja/ReturnGO | `tracking_number`, `waybill`, `trackingReference` |
+| ParcelNinja outbound ID | ParcelNinja | `id` |
+| Client reference | ParcelNinja | `clientId` |
+| ParcelNinja inbound ID | ParcelNinja | `id`, `inboundId` |
+| Inbound reference | ParcelNinja | `reference`, `receivingReference`, `supplierRef` |
+| Freshdesk ticket ID | Freshdesk | `id` |
+| Freshdesk group ID | Freshdesk | `group_id` |
+
+## 6.2 Multi-System RMA Flow
+
+1. Retrieve store RMA records from ReturnGO.
+2. Match the RMA/order number to an inbound or outbound.
+3. Use the ReturnGO `client_id` or tracking number to search ParcelNinja.
+4. Use ParcelNinja outbound or inbound detail endpoints for richer fields.
+5. Update the ReturnGO RMA comment or status if write permission exists.
+6. Match a Freshdesk ticket by its group, requester, order number, or conversation content.
+7. Update the ticket status and assignment only through authorized operations.
+8. Store a synced snapshot for reconciliation and outage fallback.
+
+## 6.3 Cross-System Field Matching
+
+| Desired data | ReturnGO | ParcelNinja | Freshdesk |
+|---|---|---|---|
+| Store | Shopify shop domain | `X-Store-Id` | `group_id` |
+| Customer | user/customer details | customer/recipient | requester |
+| Order/ref | `order_name` | `clientId`, `reference` | subject, custom fields, ticket body |
+| Tracking | `tracking_number`, `waybill` | `trackingNumber`, `waybill` | ticket body/conversation |
+| Status | RMA status | inbound/outbound status code | ticket status ID |
+| Resolution | RMA resolution/comment | delivery events | ticket closed/resolved status |
+
+---
+
+# 7. Security and Secret Handling
+
+Never publish:
+
+- Freshdesk API keys
+- ReturnGO API keys
+- ParcelNinja usernames/passwords
+- ParcelNinja store IDs that should remain private
+- Webhook secrets
+- Gemini API keys
+- Session tokens
+- Customer PII
+- Private notes
+- Delivery addresses
+
+If credentials have already been exposed in source:
+
+1. Revoke or rotate the credential immediately.
+2. Remove it from Git history and deployment logs.
+3. Add the variable to the deployment secret manager.
+4. Restart affected services.
+5. Test authentication through the `/agents/me` or health endpoints.
+6. Review repository secret scanning alerts.
+
+---
+
+# 8. Production Setup Checklist
+
+## ReturnGO
+
+- [ ] Set `RETURNGO_API_KEY`
+- [ ] Configure Diesel, Jeep, and Reebok Shopify domains
+- [ ] Verify `/rmas?pagesize=1` for each store
+- [ ] Verify RMA detail lookup
+- [ ] Verify comment write permissions
+- [ ] Verify status update permissions
+- [ ] Verify 429 handling
+- [ ] Confirm snapshot fallback
+
+## ParcelNinja
+
+- [ ] Set each store username and password
+- [ ] Set each exact store UUID
+- [ ] Verify `/inbounds`
+- [ ] Verify `/outbounds`
+- [ ] Verify outbound event lookup
+- [ ] Verify tracking lookup
+- [ ] Verify callback URL
+- [ ] Set webhook secret
+- [ ] Verify Basic Auth encoding
+- [ ] Verify status code mappings
+
+## Freshdesk
+
+- [ ] Set `FRESHDESK_DOMAIN`
+- [ ] Set `FRESHDESK_API_KEY`
+- [ ] Confirm `/agents/me`
+- [ ] Confirm agent/group access
+- [ ] Confirm Diesel, Jeep, and Reebok group IDs
+- [ ] Verify ticket field endpoint
+- [ ] Verify ticket update permissions
+- [ ] Verify closed-ticket verification
+- [ ] Verify proxy routes
+- [ ] Confirm HTML and 429 handling
+
+## General
+
+- [ ] Secrets are not committed
+- [ ] Customer PII is sanitized
+- [ ] HTTPS is used for callback URLs
+- [ ] Timeouts are configured
+- [ ] Retries use exponential backoff
+- [ ] Pagination is capped
+- [ ] Logs do not include credentials
+- [ ] Caching and snapshot fallback are monitored
+- [ ] A credential rotation procedure is documented
+```
+````

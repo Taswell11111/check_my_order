@@ -1,0 +1,6 @@
+{
+  "name": "Jeep Apparel Order & Triage Portal",
+  "description": "Customer self-service order, shipment, return, and support triage portal for Jeep Apparel South Africa.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

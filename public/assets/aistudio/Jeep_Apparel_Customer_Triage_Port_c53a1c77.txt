@@ -1,0 +1,118 @@
+# Jeep Apparel Customer Triage Portal | AI Studio update brief
+
+**Update the Jeep Apparel Triage Portal already built in Google AI Studio. Do not rebuild it.** Keep the existing layout, navigation, and working features. Inspect the current implementation first, compare it with the verified findings below, and change only what is missing or incorrect. This is not a request to deploy, enable new customer actions, or supply credentials.
+
+### Apply these updates in place
+
+1. Keep the existing order number + checkout email flow. Compare against the direct Parcelninja outbound `deliveryInfo.email` on the server before returning any order data; keep failure messages generic.
+2. Keep the existing order details screen. Correct shipment identity, latest status, item quantities and safe tracking display where needed.
+3. Use the restricted Google Sheet as the source for **Missing item** and **Fulfilment delay** notices. Parse exact shipment/SKU blocks and todayâ€™s newest qualifying unfulfilled alert. Use the cases below as regression tests.
+4. For the existing returns area, verify that it uses exact Jeep ReturnGO matches and displays the actual RMA stage. If it is not connected, leave it unavailable until the approved server-side integration is configured. Do not remove a working return feature just because the separate prototype lacked it.
+5. Keep all source calls and credentials server-side. Preserve existing verified functionality and report any gap that still needs live access or validation.
+
+## 1. Customer flow and what to display
+
+| Step / finding | Show | Do not show or imply |
+|---|---|---|
+| Landing | Order number and checkout email; **View order**. | No OTP or verification link in the agreed flow. No order details before the match. |
+| Exact order + email match | A separate **Order details** screen, with the order number and one card per verified shipment. | Never echo the stored email, shipping address, phone, recipient name, raw API responses, or internal support records. |
+| Unknown order / wrong email | Same generic error: â€œWe couldnâ€™t verify those details. Check the order number and checkout email.â€ | Donâ€™t reveal which field failed or whether an order exists. |
+| Lookup cannot safely complete | A generic temporary-unavailable message for technical failures. For absent or conflicting verification data, disclose no order details and offer a support route. | Never treat an incomplete lookup as â€œno order,â€ and never show details based on an unverified email. |
+| Shipment found | Parcelninja shipment reference, items and quantities, latest verified shipment status/time and courier/tracking link when available. Keep parcels separate. | Donâ€™t invent delivery dates, tracking links or product variants. A delivered parcel does not prove every line item was in the box. |
+| Missing item confirmed in a notice | Separate **Missing item notice**, with the matched item, quantity and associated shipment. Can appear alongside **Delivered**. | No raw email, signatures, staff names, warehouse tickets, or promise of a refund, replacement, or reshipment. |
+| Current unfulfilled alert matches | Separate **Fulfilment delay** notice alongside the actual shipment status. Picking and unfulfilled can both be true. | Donâ€™t imply cancellation, make an SLA promise, or let a stale report override newer confirmed fulfilment of the whole order. |
+| Exact ReturnGO match | Separate **Return status** per RMA, with reference, verified stage and affected items if available. | An approved/received return is not a paid refund or dispatched exchange. Do not show internal notes. |
+| Optional source unavailable | If the order was verified, keep showing available shipment data and say which notice or return check is temporarily unavailable. | Distinguish an unavailable check, a successful lookup with no match, and an ambiguous/conflicting match. Donâ€™t silently convert any of these into â€œno issue.â€ |
+
+The form submits to Node by POST. Order number and email must never appear in URL parameters, browser storage, analytics, or application logs. Trim both; preserve the exact order identifier after normalization (upper case and optional leading `#` removal), and compare the normalized email case-insensitively. Use generic errors, rate limiting suitable for multiple instances before go-live, `Cache-Control: no-store`, and server-side output escaping. Email match is a knowledge check, not proof of inbox control. Donâ€™t let it authorize payment or account changes.
+
+## 2. Parcelninja: authenticate, find all shipments, verify email
+
+- REST base: `https://storeapi.parcelninja.com/api/v1`. HTTPS Basic Auth uses the configured Parcelninja **username and password**, plus `X-Store-Id` for the Jeep Apparel store and `Accept: application/json`. A Parcelninja MCP token is **not** the REST username/password.
+- The customer order number (e.g. `J23919`) is the **`channelId`**. The warehouse shipment reference (`SHP-â€¦`) is **`clientId`**. The internal numeric **`id`** is used in `GET /outbounds/{id}` and `GET /outbounds/{id}/events`. Never treat them as interchangeable.
+- Resolve shipments by exact normalized `channelId` in the correct store. Verify the actual list/search behavior and paginate; do not assume the staging `search` query applies an exact upstream filter. Bound the search, detect incomplete/repeated pages, deduplicate by numeric ID, and check identity again on detail reads. The existing staging window is 60 days, not an assertion about the portalâ€™s final order coverage.
+- Use the **direct** outbound detail API for `deliveryInfo.email` checks. The raw field **matched the original checkout email for J23128 and J23906** in local PowerShell tests. The read-only Brain connector omitted the email. Raw `deliveryInfo` can also include `contactNo`, `customer`, and address fields; these are not needed in the customer response.
+- For a split order, collect all relevant outbound records. Until there is an authoritative order-level check, fail closed if shipment lookup coverage is incomplete or a relevant shipmentâ€™s email is absent or conflicts. Do not use one matching parcel to unlock the whole order. **A real split-shipment email test is still outstanding.**
+- **Pre-shipment gap:** Some unfulfilled orders have no outbound at all. A hit in the alert sheet does not verify the customer. To support those orders, add a trusted order-level checkout-email source (Shopify read-only or another verified order system). Keep details private until verification succeeds.
+- Use `status.code` / `status.description` and the latest valid event by `events[].timeStamp` when available. The timestamp format `YYYYMMDDHHmmss` is UTC; display in `Africa/Johannesburg` and label SAST. Do not render an old â€œPickedâ€ notice as current when Parcelninja shows Delivered. If dates tie, prefer the authoritative current shipment status; do not invent an order for tied events.
+- `items[].itemNo` is the full SKU; `items[].qty` is the shipment line quantity, not proof of what arrived. `items[].name` sometimes repeats the SKU. An exact-SKU Parcelninja inventory lookup can supply a display name; two variants can still share the same name, so do not merge by title. Group by shipment and keep full SKU for matching. Show the short SKU (e.g. `J1868737`) only as an optional display reference.
+- Tracking fields: `deliveryInfo.courierName`, `trackingNo`, `trackingUrl` as available. Only show a link for a verified HTTPS carrier URL on an approved host list; otherwise show the tracking number or â€œTracking not available yet.â€ No fabricated URLs or ETAs.
+
+[Parcelninja v1 API reference](https://github.com/Taswell11111/ParcelNinja/blob/d6d15ec1fb7664bd4b312398588af1dac6250bcc/parcelninja.apib)
+
+## 3. Warehouse notices: Google Sheet
+
+- Sheet: [warehouse emails](https://docs.google.com/spreadsheets/d/1DsLBFap5sPZ3hZaRiViJRdSBj4DlxNf4Bnky_rIIwvQ/edit?gid=0#gid=0), spreadsheet ID `1DsLBFap5sPZ3hZaRiViJRdSBj4DlxNf4Bnky_rIIwvQ`, tab ID `0`. Owned in the Customer Service account, `customerservice@ecomplete.co.za`.
+- Header: **A ID | B From | C To | D Date | E Subject | F Body**. Resolve the actual tab title from the tab ID before building A1 ranges. Read only what the backend needs. Header and `F610` were successfully read as the portal service account using a read-only token. That verifies access, not live portal rendering.
+- Use the Sheets REST `spreadsheets.get` (only tab metadata) and `values.get` / `values.batchGet` with `https://www.googleapis.com/auth/spreadsheets.readonly`. The earlier `values:batchGetByDataFilter` test failed with that scope. Never send the raw sheet or raw bodies to the browser, and do not publish the sheet.
+- **Finding rows is simple:** Search `F` for the exact shipment ID, or use **E + D** to find the dayâ€™s unfulfilled alert, then parse **F**. The sender allowlist is a content safeguard for a mixed email feed, **not** a Google permission. Configure approved exact `From` mailboxes once on the server, not as startup prompts or form inputs. The warehouse sender reported is `support.sm@dpwssa.com`; confirm **B610** before relying on it. `customerservice@ecomplete.co.za` is the recipient on the warehouse email and the actual **From** on the supplied Freshdesk-wrapped unfulfilled example. Do not use `To`, email signatures or quoted senders as the sheet rowâ€™s sender. A sender match alone is not proof of the notice.
+- Viewer access covers the **whole spreadsheet**. For production, prefer a separate, restricted Jeep-only feed of structured notices (type, timestamp, order or shipment ID, SKU, quantity, status, internal provenance). Do not expose full bodies or unrelated brands. If the feed is not refreshed or data is ambiguous, report the check as unavailable or needing review.
+
+### Missing-item lookup
+
+1. Verify the shopper first, then take the exact `SHP-â€¦` references belonging to the order. Find warehouse notices that explicitly report a shortage (the confirmed example says â€œunable to locate the missing itemsâ€).
+2. Normalize HTML line breaks, whitespace/NBSP and dash variants. Parse by **shipment block**, ending at the next shipment header. Extract `SKU` and `QTY` from the same block even when on separate lines. Do not accept a substring match, borrow a nearby quantity, or use unrelated quoted text as a match.
+3. Join the exact **full SKU** to the corresponding shipmentâ€™s item list. Require a positive integer quantity consistent with the line quantity. Deduplicate repeated/quoted copies of the same evidence; do not add them together. Conflicting quantities or unmatched SKUs require review rather than a customer-facing count.
+4. Treat a canceled outbound as separate evidence if actually found; do not infer a shortage, replacement, or order cancellation from it. A warehouse statement that it will â€œsend the remaining balanceâ€ is not proof the missing SKU itself was dispatched.
+
+**Reference example: `F610` / [Freshdesk #917177](https://ecomplete.freshdesk.com/a/tickets/917177)**
+
+| Order | Exact original shipment block | Extract only |
+|---|---|---|
+| `J23919` | `SHP-10001483115` | `A056-J1868737`, quantity 1. Parcelninja showed Delivered. The reported canceled `SHP-10001486492` did not resolve in the connector and is not needed for this match. |
+| `J23906` | `SHP-10001482251` | `A056-J1871113`, quantity 1. Inventory label: `WORKSHIRT SHORT SLEEVE`. Parcelninja showed Delivered on 4 Dec 2026. |
+
+The two blocks are in the same warehouse email. A naÃ¯ve row-wide SKU search would assign the wrong item. For J23906, [customer ticket #918086](https://ecomplete.freshdesk.com/a/tickets/918086) reported the shortage but did not identify the SKU; #917177 supplies the warehouse evidence. Only surface a customer-safe support reference if a verified customer ticket is linked. Freshdesk direct shipment-text search did not work through the available connection, which is why the Sheet is the notice source in this design.
+
+### Unfulfilled lookup
+
+1. Filter to **the South African calendar day** (`Africa/Johannesburg`) and normalize the subject. Match the prefix `IMPORTANT | Jeep Apparel South Africa:` including wrappers such as `Re: [#918309] IMPORTANT | Jeep Apparel South Africa: â€¦`. The subjectâ€™s count is not the customer result.
+2. Select the newest qualifying alert for that day, using reliable timestamp evidence (the Sheet date may be `dd/MM/yyyy` without a time; the original message can have a quoted send time, e.g. 08:00). Deduplicate identical copies. If conflicting same-day copies cannot be ordered, or the newest candidate is malformed, return needs-review/unavailable; donâ€™t fall back to an older alert to manufacture a current delay.
+3. Read `Body`, normalize HTML line breaks, and segment on exact order lines. Display a delay only when that orderâ€™s block has exact `status: UNFULFILLED`. Exclude `FULFILLMENT_NOT_REQUIRED`; do not use substring matching. Never use the customer name in the row for lookup or display.
+4. Use newer fulfilment evidence to suppress the notice only when it covers the **whole order**. One delivered parcel is not enough to clear a split order, especially with a known shortage. A Parcelninja picking event does not contradict the alert. Label the alert date if shown and donâ€™t promise a dispatch time.
+
+**Reference:** [Freshdesk #918309](https://ecomplete.freshdesk.com/a/tickets/918309), 5 Dec 2026. `J23128` is `UNFULFILLED` in the alert and was in the Parcelninja picking queue. `J16773` is `FULFILLMENT_NOT_REQUIRED` and must not trigger a delay. These are historical test fixtures; use a controlled clock for tests and todayâ€™s newest alert for actual customer requests.
+
+## 4. ReturnGO lookup
+
+- After the email check, query the **Jeep** store for the order name. The existing read-only connection supports `list_rmas` by `order_name` (both plain and leading-`#` variants can be queried), with a cursor. Normalize and exact-match the returned `order_name`; paginate to completion, deduplicate by `rmaId`, and never expose returns from another store/order.
+- Display the verified RMA stage (`Pending`, `Approved`, `Received`, etc.) and affected items only if supported by the matching RMA details. Donâ€™t infer payment or exchange dispatch from the stage. If unavailable, flag it separately from â€œno matching return.â€
+- Live connector checks: `J23227` returned **RMA 13403481, Received**; `J23906` returned no RMA in the completed lookup. The separate local Node prototype did **not** call ReturnGO; the existing AI Studio appâ€™s wiring has not been inspected. Validate the server-side route/auth contract before adding it; do not fabricate a raw API URL.
+
+## 5. Environments, runtime identity and secrets
+
+**Google Cloud project:** `weighty-arch-484310-b1` (number `213185505458`). **Dedicated portal service account:** `jeep-triage-portal@weighty-arch-484310-b1.iam.gserviceaccount.com`. It was created, the Sheet was shared to it as Viewer, and its read was verified. Keep the Sheet restricted and enable the Sheets API in this same project (already enabled). Do not use a downloaded service-account key file.
+
+- **Local:** Native Windows PowerShell 7, Node.js 22+, `gcloud.cmd`. Existing launcher obtains a short-lived Sheets-read-only OAuth token using the portal account and passes local config in memory to Node; it binds to `http://127.0.0.1:3000` only. The token lasts ten minutes. The local impersonation grant to the operator is scoped to this specific service account; remove it when the one-off tests are done. It is not required by the deployed service. Improve the launcher by removing repeated sender prompts and using an approved Windows credential store for local Parcelninja credentials, not a plaintext `.env`, synced folder, ZIP or repository.
+- **Cloud Run staging:** Deploy a separate private service from local PowerShell, no Cloud Shell needed. Run as the dedicated portal identity and listen on `PORT`. Verify an approved runtime mechanism to obtain the Sheets read-only scope; access from an impersonated local user does not prove it works in Cloud Run. The staged code includes a runtime token-minting path; do not assume the runtime can mint that token or grant broad impersonation to make it work. Verify with the deployment owner, on the specific account and in private staging. Keep staff-only IAM on staging. Do not use the shared default Compute account for the portal.
+- **Go-live:** Requires a stable customer-facing HTTPS URL. Localhost is not shareable. Only publish a customer URL after private staging, end-to-end live-read tests, rate limiting, and privacy/customer verification review. No public deployment has been confirmed.
+
+**Secret Manager metadata** (names and enabled versions observed; values not read):
+
+| Secret name | Enabled versions observed | How to treat it |
+|---|---|---|
+| `parcelninja-stores-json` | `1` | Existing Parcelninja connector store configuration. Its schema and contents were not inspected. Do not give the portal a multi-brand secret by default. |
+| `parcelninja-mcp-token` | `1` | Connector token, not a direct Parcelninja REST credential. |
+| `freshdesk-api-key` | `2`, `1` | Existing Freshdesk connector credential. Not needed for the read-only Sheets notice path. Which version is deployed was not established. |
+| `freshdesk-mcp-token` | `1` | Connector token. Not needed for the Sheets notice path. |
+| `returngo-api-key` | `1` | Existing secret. Determine which service uses it and verify grants before integrating. |
+| `returngo-mcp-token` | `1` | Connector token. Confirm invocation contract and minimum access before use. |
+
+The Parcelninja pair had direct Secret Accessor grants for `parcelninja-mcp-runtime@weighty-arch-484310-b1.iam.gserviceaccount.com`; the Freshdesk pair had direct grants for `freshdesk-mcp-runtime@weighty-arch-484310-b1.iam.gserviceaccount.com`. No Jeep portal secret access was verified. The stage accepts server-side config keys `PNJ_USER`, `PNJ_PASSWORD`, `PNJ_STORE_ID`, `WAREHOUSE_SHEET_ID`, `PORTAL_SA`, `WAREHOUSE_SENDERS`, `PORTAL_ORIGIN` and optional `TRACKING_HOSTS`. **These are configuration keys, not confirmed Secret Manager entry names.** For direct REST, provision/confirm Jeep-only credentials and grant the runtime access to those specific secret versions only. If using MCP for selected operations, verify what the portal needs to invoke it and leave the upstream credentials with the existing connector. Rotate any credential material exposed during earlier troubleshooting before deployment. Never enter real credentials, tokens, emails or raw warehouse rows into an AI Studio prompt or generated client code.
+
+**Reference prototype only:** A real browser POST returned 403 before reaching the upstream APIs. The original server combined `Referrer-Policy: no-referrer` with a strict Origin check. Use `strict-origin` and retain the exact origin check (`http://127.0.0.1:3000` locally; actual approved HTTPS origin in hosting). Apply this fix only if the existing app has the same combination of headers and the same failure. Confirm by reloading and submitting in a real browser; the local prototype fix was suggested, not verified end to end. A separate Chrome DevTools CSP warning is not a reason to relax production CSP.
+
+## 6. Acceptance gates and later scope
+
+| Test | Must observe |
+|---|---|
+| `J23906` and correct checkout email | Delivered and **1 Ã— `A056-J1871113` reported missing**, no neighboring SKU. Checkout match already verified directly. |
+| `J23919` and correct checkout email | Delivered and **1 Ã— `A056-J1868737` reported missing**, independent of the canceled outbound. Do not assume this orderâ€™s email match has already been tested. |
+| `J23128` and correct checkout email | With the 5 Dec fixture, show fulfilment delay alongside picking; in a live test use todayâ€™s qualifying alert and suppress if the whole order is now verifiably fulfilled. Checkout match already verified directly. |
+| `J16773` fixture | No delay based on `FULFILLMENT_NOT_REQUIRED`. |
+| `J23227` ReturnGO fixture | Show RMA `13403481` as **Received**, not refund paid. |
+| Wrong email / unknown order / conflicting split email | No order details. Correctly distinguish upstream failure without revealing whether the order exists. |
+| Two legitimate split outbounds | Both join to the exact order, verify against the same checkout email, and are rendered separately. Still needs a real fixture. |
+| Sources unavailable / forwarded duplicates / ambiguous row | Render no unsupported assertion; duplicates do not add quantity and malformed dates do not resurrect stale alerts. |
+
+Optional reference only, not replacement projects: [staging Node source](https://t3480788.p.clickup-attachments.com/t3480788/3388d971-28d1-52c3-9fd6-7b46d5a479f8/jeep-triage-staging.zip?view=open) and [local live-read package](https://t3480788.p.clickup-attachments.com/t3480788/d032d878-7aa8-5d41-8c10-c006fdc1254e/jeep-triage-local-live.zip?view=open). Local tests passed with mocked HTTP responses; Google Sheet access and two direct email matches were verified separately. A complete, successful live browser run has not been confirmed. This update is read-only: **no ticket creation, urgent-support submission, replacement, refund or gift-card processing.** The previously proposed choices (replacement plus 20% credit, gift card plus 20%, or refund to original tender) require policy approval and implementation before display. If support submissions are added later, use a deduplicated server-side record (e.g. Firestore) and an approved Freshdesk queue, keep the current verified contact path, and say â€œRequest receivedâ€ only after persistence. Never let a contact-email field change the order address, account or refund destination.
