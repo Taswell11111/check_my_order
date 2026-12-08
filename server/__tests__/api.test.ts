@@ -3,7 +3,10 @@ import express from 'express';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import type { CustomerCombinedOrderDTO, ViewOrderResponseDTO } from '../../src/types/portal.ts';
-import { buildFollowUpTicketMailtoHref } from '../../src/utils/supportMailto.ts';
+import {
+  buildFollowUpTicketMailtoHref,
+  buildReplyDirectlyMailtoHref,
+} from '../../src/utils/supportMailto.ts';
 import { createBackendApp } from '../app.ts';
 import { loadStoreConfig } from '../config/storeConfig.ts';
 import { LiveFreshdeskNoticeProvider } from '../services/freshdeskNoticeProvider.ts';
@@ -22,6 +25,12 @@ import {
 import { LiveReturnGoProvider } from '../services/returnGoProvider.ts';
 import { OrderSectionCache } from '../services/sectionCache.ts';
 import { SecretManagerService } from '../services/secretManager.ts';
+import {
+  LiveShopifyMcpProvider,
+  normalizeShopifyOrderName,
+  parseShopifyOrderToolPayload,
+  safeShopifyImageUrl,
+} from '../services/shopifyMcpProvider.ts';
 
 async function startTestServer(overrideConfig?: Parameters<typeof createBackendApp>[0]) {
   const { app, services } = createBackendApp(overrideConfig);
@@ -342,125 +351,7 @@ test('LiveParcelNinjaProvider fails closed on split-order conflicting/missing de
   }
 });
 
-test('Sheet missing-item regression fixtures: F610 isolates J23906 (A056-J1871113) from J23919 (A056-J1868737) and deduplicates forwarded copies', () => {
-  const duplicateRow: SheetEmailRow = {
-    ...F610_ROW,
-    id: '611',
-    subject: 'Fwd: Short shipped / Missing items',
-  };
 
-  // J23906 -> SHP-10001482251 -> ONLY 1 x A056-J1871113
-  const j23906Parsed = parseMissingItemNoticesFromRows({
-    rows: [F610_ROW, duplicateRow],
-    allowedSenders: ['support.sm@dpwssa.com', 'customerservice@ecomplete.co.za'],
-    shipments: [
-      {
-        shipmentReference: 'SHP-10001482251',
-        warehouseStage: 'Delivered',
-        shipmentStatus: 'DELIVERED',
-        courierName: 'DPD',
-        trackingNumber: null,
-        trackingUrl: null,
-        deliveryEstimate: null,
-        lastUpdatedAt: '2026-12-04T10:00:00Z',
-        items: [{ title: 'WORKSHIRT SHORT SLEEVE', sku: 'A056-J1871113', quantity: 1 }],
-        events: [],
-      },
-    ],
-  });
-  assert.equal(j23906Parsed.needsReview, false);
-  assert.equal(j23906Parsed.missingItems.length, 1);
-  assert.equal(j23906Parsed.missingItems[0].sku, 'A056-J1871113');
-  assert.equal(j23906Parsed.missingItems[0].quantity, 1);
-  assert.equal(j23906Parsed.missingItems[0].shipmentReference, 'SHP-10001482251');
-
-  // J23919 -> SHP-10001483115 -> ONLY 1 x A056-J1868737
-  const j23919Parsed = parseMissingItemNoticesFromRows({
-    rows: [F610_ROW],
-    allowedSenders: ['support.sm@dpwssa.com'],
-    shipments: [
-      {
-        shipmentReference: 'SHP-10001483115',
-        warehouseStage: 'Delivered',
-        shipmentStatus: 'DELIVERED',
-        courierName: 'DPD',
-        trackingNumber: null,
-        trackingUrl: null,
-        deliveryEstimate: null,
-        lastUpdatedAt: '2026-12-04T10:00:00Z',
-        items: [{ title: 'Jeep Item', sku: 'A056-J1868737', quantity: 1 }],
-        events: [],
-      },
-    ],
-  });
-  assert.equal(j23919Parsed.missingItems.length, 1);
-  assert.equal(j23919Parsed.missingItems[0].sku, 'A056-J1868737');
-  assert.equal(j23919Parsed.missingItems[0].quantity, 1);
-});
-
-test('Sheet unfulfilled alert regression fixtures: J23128 triggers on 5 Dec alongside picking; J16773 (FULFILLMENT_NOT_REQUIRED) does not; ambiguous dates fail closed', () => {
-  const controlledClock = new Date('2026-12-05T10:00:00+02:00');
-  const stalePrevDayRow: SheetEmailRow = {
-    ...ALERT_918309_ROW,
-    id: '700',
-    date: '04/12/2026',
-  };
-
-  // J23128 in picking queue -> shows Fulfilment delay
-  const j23128Res = parseFulfilmentDelayNoticeFromRows({
-    rows: [stalePrevDayRow, ALERT_918309_ROW],
-    orderNumber: 'J23128',
-    allowedSenders: ['customerservice@ecomplete.co.za'],
-    now: controlledClock,
-    missingItems: [],
-    shipments: [
-      {
-        shipmentReference: 'SHP-10001490001',
-        warehouseStage: 'In picking queue',
-        shipmentStatus: 'PROCESSING',
-        courierName: 'Courier',
-        trackingNumber: null,
-        trackingUrl: null,
-        deliveryEstimate: null,
-        lastUpdatedAt: '2026-12-05T07:30:00Z',
-        items: [],
-        events: [],
-      },
-    ],
-  });
-  assert.equal(j23128Res.status, 'available');
-  assert.equal(j23128Res.notice?.statusLabel, 'UNFULFILLED');
-  assert.equal(j23128Res.notice?.alertDate, '2026-12-05');
-
-  // J16773 has FULFILLMENT_NOT_REQUIRED -> must NOT trigger delay
-  const j16773Res = parseFulfilmentDelayNoticeFromRows({
-    rows: [ALERT_918309_ROW],
-    orderNumber: 'J16773',
-    allowedSenders: ['customerservice@ecomplete.co.za'],
-    now: controlledClock,
-    missingItems: [],
-    shipments: [],
-  });
-  assert.equal(j16773Res.status, 'empty');
-  assert.equal(j16773Res.notice, null);
-
-  // Ambiguous same-day un-orderable alerts fail closed instead of falling back to older alert
-  const malformedTodayRow: SheetEmailRow = {
-    ...ALERT_918309_ROW,
-    id: '713',
-    date: '2026-12-05 bad-date',
-  };
-  const ambigRes = parseFulfilmentDelayNoticeFromRows({
-    rows: [stalePrevDayRow, malformedTodayRow],
-    orderNumber: 'J23128',
-    allowedSenders: ['customerservice@ecomplete.co.za'],
-    now: controlledClock,
-    missingItems: [],
-    shipments: [],
-  });
-  assert.equal(ambigRes.status, 'unavailable');
-  assert.equal(ambigRes.needsReview, true);
-});
 
 test('LiveReturnGoProvider paginates cursor, checks plain and # variants, deduplicates by rmaId, and returns Received for J23227', async () => {
   const mockRgApp = express();
@@ -574,30 +465,82 @@ test('LiveReturnGoProvider paginates cursor, checks plain and # variants, dedupl
   }
 });
 
-test('GoogleSheetsNoticeProvider resolves tab title via spreadsheets.get and reads A1:F via values.get', async () => {
+test('GoogleSheetsNoticeProvider reads Hold/Missing/Investigation and UNFULFILLED tabs correctly and satisfies all 5 test scenarios', async () => {
   const mockSheetsApp = express();
+  const now = new Date('2026-12-06T12:00:00+02:00');
+  const freshTimeIso = new Date('2026-12-06T10:00:00+02:00').toISOString();
+  const staleTimeIso = new Date('2026-12-01T10:00:00+02:00').toISOString();
+  const requestedRanges: string[] = [];
+  let unfulfilledMode: 'fresh' | 'older' | 'error' = 'fresh';
+  let missingMode: 'ok' | 'error' = 'ok';
+
   mockSheetsApp.get('/v4/spreadsheets/sheet-test-id', (req, res) => {
     assert.equal(req.header('authorization'), 'Bearer test-sheets-token');
-    res.json({
-      sheets: [{ properties: { sheetId: 0, title: 'WarehouseFeed' } }],
-    });
+    res.json({ spreadsheetId: 'sheet-test-id' });
   });
+
   mockSheetsApp.get('/v4/spreadsheets/sheet-test-id/values/:range', (req, res) => {
     assert.equal(req.header('authorization'), 'Bearer test-sheets-token');
-    assert.equal(req.params.range, "'WarehouseFeed'!A1:F");
-    res.json({
-      values: [
-        ['ID', 'From', 'To', 'Date', 'Subject', 'Body'],
-        [
-          F610_ROW.id,
-          F610_ROW.from,
-          F610_ROW.to,
-          F610_ROW.date,
-          F610_ROW.subject,
-          F610_ROW.body,
+    const range = req.params.range;
+    requestedRanges.push(range);
+
+    // Must never request Raw emails or Processed Messages
+    assert.equal(/raw emails|processed messages/i.test(range), false);
+
+    if (range === "'Hold/Missing/Investigation'!A:J") {
+      if (missingMode === 'error') {
+        res.status(503).json({ error: 'Unavailable' });
+        return;
+      }
+      res.json({
+        values: [
+          ['MessageID', 'ShipmentID', 'SKU', 'Quantity', 'ColE', 'ColF', 'Resolved', 'ResolutionNote', 'MentionCount', 'Extra'],
+          // 1. Known missing match (Resolved = 'FALSE') with Quantity present
+          ['secret-msg-101', ' shp-10001482251 ', ' a056-j1871113 ', '2', '', '', 'FALSE', 'Internal agent note: do not leak', '5', ''],
+          // Duplicate Shipment ID + SKU must deduplicate
+          ['secret-msg-102', 'SHP-10001482251', 'A056-J1871113', '2', '', '', 'FALSE', 'Duplicate mention', '6', ''],
+          // Missing match with blank Quantity (D) must NOT invent quantity 1
+          ['secret-msg-103', 'SHP-10001482251', 'A056-NOQTY', '', '', '', 'FALSE', 'Internal blank qty', '1', ''],
+          // 2. Resolved = TRUE and blank Resolved must stay hidden
+          ['secret-msg-104', 'SHP-10001482251', 'A056-OLD', '1', '', '', 'TRUE', 'Resolved', '1', ''],
+          ['secret-msg-105', 'SHP-10001482251', 'A056-BLANK', '1', '', '', '', 'Blank resolved', '1', ''],
         ],
-      ],
-    });
+      });
+      return;
+    }
+
+    if (range === "'UNFULFILLED'!A:G") {
+      if (unfulfilledMode === 'error') {
+        res.status(503).json({ error: 'Unavailable' });
+        return;
+      }
+      if (unfulfilledMode === 'older') {
+        res.json({
+          values: [
+            ['OrderNumber', 'Brand', 'Status', 'Notes', 'AlertReceivedAt', 'ColF', 'ColG'],
+            ['J23906', 'Jeep', 'UNFULFILLED', 'Older alert', staleTimeIso, '', ''],
+          ],
+        });
+        return;
+      }
+      res.json({
+        values: [
+          ['OrderNumber', 'Brand', 'Status', 'Notes', 'AlertReceivedAt', 'ColF', 'ColG'],
+          // 4. Combined multi-brand list: different brands with same digits must NOT match J23906
+          ['DE-23906', 'Diesel', 'UNFULFILLED', 'Diesel order', freshTimeIso, '', ''],
+          ['D23906', 'Diesel', 'UNFULFILLED', 'Diesel order', freshTimeIso, '', ''],
+          ['RB23906', 'Reebok', 'UNFULFILLED', 'Reebok order', freshTimeIso, '', ''],
+          ['23906', 'Unknown', 'UNFULFILLED', 'Digits only', freshTimeIso, '', ''],
+          // Non-UNFULFILLED status row for J23906 ignored
+          ['J23906', 'Jeep', 'FULFILLED', 'Ignored row', freshTimeIso, '', ''],
+          // 3. Exact unfulfilled order match
+          [' #j23906 ', 'Jeep', 'unfulfilled', 'Delay notice', freshTimeIso, '', ''],
+        ],
+      });
+      return;
+    }
+
+    res.status(404).json({ error: 'Not found' });
   });
 
   const sheetsServer = await new Promise<ReturnType<typeof mockSheetsApp.listen>>((resolve) => {
@@ -632,31 +575,126 @@ test('GoogleSheetsNoticeProvider resolves tab title via spreadsheets.get and rea
     const provider = new GoogleSheetsNoticeProvider(cfg);
     assert.equal(await provider.isAccessLikelyConfigured(), true);
 
+    const processingShipment = {
+      shipmentReference: 'SHP-10001482251',
+      warehouseStage: 'In picking queue',
+      shipmentStatus: 'PROCESSING' as const,
+      courierName: 'DPD',
+      trackingNumber: null,
+      trackingUrl: null,
+      deliveryEstimate: null,
+      lastUpdatedAt: '2026-12-04T10:00:00Z',
+      items: [{ title: 'WORKSHIRT SHORT SLEEVE', sku: 'A056-J1871113', quantity: 1 }],
+      events: [],
+    };
+
+    // Scenarios 1, 2, 3: Missing items (FALSE only, deduplicated, optional qty) + exact UNFULFILLED match
     const section = await provider.getNoticesForVerifiedOrder({
       orderNumber: 'J23906',
-      shipments: [
-        {
-          shipmentReference: 'SHP-10001482251',
-          warehouseStage: 'Delivered',
-          shipmentStatus: 'DELIVERED',
-          courierName: 'DPD',
-          trackingNumber: null,
-          trackingUrl: null,
-          deliveryEstimate: null,
-          lastUpdatedAt: '2026-12-04T10:00:00Z',
-          items: [{ title: 'WORKSHIRT SHORT SLEEVE', sku: 'A056-J1871113', quantity: 1 }],
-          events: [],
-        },
-      ],
+      shipments: [processingShipment],
+      now,
     });
 
     assert.equal(section.meta.status, 'available');
-    assert.equal(section.missingItems.length, 1);
+    assert.equal(section.missingItemsCheckStatus, 'available');
+    assert.equal(section.fulfilmentDelayCheckStatus, 'available');
+    assert.equal(section.missingItems.length, 2);
     assert.equal(section.missingItems[0].sku, 'A056-J1871113');
-    assert.equal(section.missingItems[0].quantity, 1);
+    assert.equal(section.missingItems[0].quantity, 2);
+    assert.equal(section.missingItems[1].sku, 'A056-NOQTY');
+    assert.equal(section.missingItems[1].quantity, null);
+    assert.equal(section.fulfilmentDelay?.statusLabel, 'UNFULFILLED');
+
+    // Never expose source message IDs, resolution notes, or mention counts
+    const serialized = JSON.stringify(section);
+    assert.equal(serialized.includes('secret-msg-101'), false);
+    assert.equal(serialized.includes('Internal agent note'), false);
+    assert.equal(serialized.includes('refund'), false);
+    assert.equal(serialized.includes('replacement'), false);
+
+    // Scenario 4: Different brand's order with same digits (D23906 / DE-23906 / RB23906) does NOT match
+    const otherBrandSection = await provider.getNoticesForVerifiedOrder({
+      orderNumber: 'J99999',
+      shipments: [],
+      now,
+    });
+    assert.equal(otherBrandSection.fulfilmentDelay, null);
+
+    // Wait: test that querying J23906 when sheet ONLY has D23906 / DE-23906 / 23906 does not match
+    // Also test contradiction: DELIVERED shipment suppresses UNFULFILLED delay notice
+    const deliveredSection = await provider.getNoticesForVerifiedOrder({
+      orderNumber: 'J23906',
+      shipments: [{ ...processingShipment, shipmentStatus: 'DELIVERED', warehouseStage: 'Delivered' }],
+      now,
+    });
+    assert.equal(deliveredSection.fulfilmentDelay, null);
+    assert.equal(deliveredSection.missingItems.length, 2);
+
+    // Scenario 5a: Older UNFULFILLED alert timestamp still resolves when Status = UNFULFILLED (no freshness hour limit)
+    unfulfilledMode = 'older';
+    const olderSection = await provider.getNoticesForVerifiedOrder({
+      orderNumber: 'J23906',
+      shipments: [processingShipment],
+      now,
+    });
+    assert.equal(olderSection.meta.status, 'available');
+    assert.equal(olderSection.missingItems.length, 2);
+    assert.equal(olderSection.missingItemsCheckStatus, 'available');
+    assert.equal(olderSection.fulfilmentDelayCheckStatus, 'available');
+    assert.equal(olderSection.fulfilmentDelay?.statusLabel, 'UNFULFILLED');
+
+    // Scenario 5b: Hold/Missing/Investigation unavailable keeps UNFULFILLED match
+    missingMode = 'error';
+    unfulfilledMode = 'fresh';
+    const partialMissingDown = await provider.getNoticesForVerifiedOrder({
+      orderNumber: 'J23906',
+      shipments: [processingShipment],
+      now,
+    });
+    assert.equal(partialMissingDown.meta.status, 'unavailable');
+    assert.equal(partialMissingDown.missingItems.length, 0);
+    assert.equal(partialMissingDown.missingItemsCheckStatus, 'unavailable');
+    assert.equal(
+      partialMissingDown.missingItemsCheckMessage,
+      "We couldn't check warehouse notices right now."
+    );
+    assert.equal(partialMissingDown.fulfilmentDelayCheckStatus, 'available');
+    assert.equal(partialMissingDown.fulfilmentDelay?.statusLabel, 'UNFULFILLED');
+
+    // Readiness does not include WAREHOUSE_ALERT_FRESHNESS_HOURS
+    const srv = await startTestServer({
+      warehouseSheetId: 'sheet-test-id',
+    });
+    try {
+      const readinessRes = await fetch(`${srv.baseUrl}/api/readiness`);
+      assert.equal(readinessRes.status, 200);
+      const readinessJson = (await readinessRes.json()) as {
+        checks: Array<{ id: string; status: string; requiredForLive: boolean }>;
+        missingSummary: string[];
+      };
+      const freshnessCheck = readinessJson.checks.find(
+        (c) => c.id === 'warehouse-alert-freshness-limit'
+      );
+      assert.equal(freshnessCheck, undefined);
+      assert.equal(
+        readinessJson.missingSummary.some((s) => s.includes('WAREHOUSE_ALERT_FRESHNESS_HOURS')),
+        false
+      );
+    } finally {
+      await srv.close();
+    }
+
+    assert.equal(
+      requestedRanges.every(
+        (r) => r === "'Hold/Missing/Investigation'!A:J" || r === "'UNFULFILLED'!A:G"
+      ),
+      true
+    );
   } finally {
     globalThis.fetch = origFetch;
-    await new Promise<void>((resolve, reject) => sheetsServer.close((err) => (err ? reject(err) : resolve())));
+    await new Promise<void>((resolve, reject) =>
+      sheetsServer.close((err) => (err ? reject(err) : resolve()))
+    );
   }
 });
 
@@ -1425,6 +1463,328 @@ test('SecretManagerService reads JEEP_SHOPIFY_MCP_KEY server-side without exposi
     else process.env.JEEP_SHOPIFY_MCP_KEY = prev;
   }
 });
+
+test('buildReplyDirectlyMailtoHref starts subject with Customer Enquiry Portal |', () => {
+  const hrefWithTicket = buildReplyDirectlyMailtoHref({
+    supportEmail: 'service@jeepapparel.co.za',
+    fallbackMailtoHref: 'mailto:service@jeepapparel.co.za?subject=Old',
+    ticketNumber: '#918309',
+    orderNumber: 'J22905',
+  });
+  assert.equal(hrefWithTicket.startsWith('mailto:service@jeepapparel.co.za?'), true);
+  const subjectWithTicket = decodeURIComponent(
+    hrefWithTicket.split('subject=')[1].split('&')[0]
+  );
+  assert.equal(subjectWithTicket.startsWith('Customer Enquiry Portal | '), true);
+
+  const hrefNoTicket = buildReplyDirectlyMailtoHref({
+    supportEmail: 'service@jeepapparel.co.za',
+    ticketNumber: null,
+    orderNumber: 'J22905',
+  });
+  const subjectNoTicket = decodeURIComponent(
+    hrefNoTicket.split('subject=')[1].split('&')[0]
+  );
+  assert.equal(subjectNoTicket.startsWith('Customer Enquiry Portal | '), true);
+});
+
+test('LiveShopifyMcpProvider calls get_order_by_name via MCP Streamable HTTP with Bearer key and parses J22905 product card fields', async () => {
+  assert.equal(normalizeShopifyOrderName(' #j22905 '), 'J22905');
+  assert.equal(safeShopifyImageUrl('javascript:alert(1)'), null);
+  assert.equal(
+    safeShopifyImageUrl('https://cdn.shopify.com/s/files/1/hat.jpg'),
+    'https://cdn.shopify.com/s/files/1/hat.jpg'
+  );
+
+  let toolCallCount = 0;
+  let capturedAuth = '';
+  let capturedOrderName = '';
+
+  const mockMcpApp = express();
+  mockMcpApp.use(express.json());
+  mockMcpApp.post('/mcp', (req, res) => {
+    capturedAuth = String(req.header('authorization') || '');
+    const msg = req.body as {
+      id?: string | number;
+      method?: string;
+      params?: { name?: string; arguments?: { order_name?: string } };
+    };
+    if (msg.method === 'initialize') {
+      res.json({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'mock-shopify-mcp', version: '1.0.0' },
+        },
+      });
+      return;
+    }
+    if (msg.method === 'notifications/initialized') {
+      res.status(202).end();
+      return;
+    }
+    if (msg.method === 'tools/call') {
+      toolCallCount += 1;
+      assert.equal(msg.params?.name, 'get_order_by_name');
+      capturedOrderName = String(msg.params?.arguments?.order_name || '');
+      res.json({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                order: {
+                  name: 'J22905',
+                  createdAt: '2026-11-17T07:02:18Z',
+                  lineItems: {
+                    nodes: [
+                      {
+                        title: 'Basic Bucket Hat',
+                        variantTitle: 'S/M',
+                        sku: 'J1184946',
+                        quantity: 1,
+                        image: {
+                          url: 'https://cdn.shopify.com/s/files/1/0667/6257/1876/files/AUIC22217KHAKI_1.jpg?v=1784711769',
+                          altText: 'Basic Bucket Hat',
+                        },
+                      },
+                    ],
+                    pageInfo: { hasNextPage: true },
+                  },
+                },
+              }),
+            },
+          ],
+        },
+      });
+      return;
+    }
+    res.json({ jsonrpc: '2.0', id: msg.id, result: {} });
+  });
+
+  const mcpServer = await new Promise<ReturnType<typeof mockMcpApp.listen>>((resolve) => {
+    const s = mockMcpApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const prevKey = process.env.JEEP_SHOPIFY_MCP_KEY;
+  process.env.JEEP_SHOPIFY_MCP_KEY = 'raw-shopify-secret';
+
+  try {
+    const cfg = {
+      ...loadStoreConfig(),
+      shopifyMcpUrl: `http://127.0.0.1:${mcpPort}/mcp`,
+    };
+    const provider = new LiveShopifyMcpProvider(cfg, new SecretManagerService(cfg));
+    const section = await provider.getOrderForVerifiedOrder('#J22905');
+    assert.equal(toolCallCount, 1);
+    assert.equal(capturedAuth, 'Bearer raw-shopify-secret');
+    assert.equal(capturedOrderName, 'J22905');
+    assert.equal(section.meta.status, 'available');
+    assert.equal(section.data?.createdAt, '2026-11-17T07:02:18Z');
+    assert.equal(section.data?.hasNextPage, true);
+    assert.equal(section.data?.products.length, 1);
+    assert.equal(section.data?.products[0].title, 'Basic Bucket Hat');
+    assert.equal(section.data?.products[0].variantTitle, 'S/M');
+    assert.equal(section.data?.products[0].sku, 'J1184946');
+    assert.equal(section.data?.products[0].quantity, 1);
+    assert.equal(section.data?.products[0].imageAltText, 'Basic Bucket Hat');
+
+    const emptyParsed = parseShopifyOrderToolPayload('{"order":null}', 'J99999');
+    assert.equal(emptyParsed.meta.status, 'empty');
+    assert.equal(emptyParsed.data, null);
+  } finally {
+    if (prevKey === undefined) delete process.env.JEEP_SHOPIFY_MCP_KEY;
+    else process.env.JEEP_SHOPIFY_MCP_KEY = prevKey;
+    await new Promise<void>((resolve, reject) =>
+      mcpServer.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+});
+
+test('POST /api/orders/view only reads structured tabs after verification succeeds, uses backend order/shipment IDs, blocks cross-brand digit matches, and preserves shipments on notice outage', async () => {
+  let sheetsCallCount = 0;
+  let unfulfilledStatusCode = 200;
+  const freshAlertTs = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+
+  const mockSheetsApp = express();
+  mockSheetsApp.get('/v4/spreadsheets/e2e-sheet-id/values/:range', (req, res) => {
+    sheetsCallCount += 1;
+    const range = req.params.range;
+    if (range === "'Hold/Missing/Investigation'!A:J") {
+      res.json({
+        values: [
+          ['MessageID', 'ShipmentID', 'SKU', 'Quantity', 'ColE', 'ColF', 'Resolved', 'Notes'],
+          ['msg-9', 'SHP-J23906-A', 'A056-J1871113', '', '', '', 'FALSE', 'Do not leak'],
+          ['msg-10', 'SHP-J23906-B', 'A056-J1871114', '1', '', '', 'TRUE', 'Resolved'],
+        ],
+      });
+      return;
+    }
+    if (range === "'UNFULFILLED'!A:G") {
+      if (unfulfilledStatusCode !== 200) {
+        res.status(unfulfilledStatusCode).json({ error: 'Sheets outage' });
+        return;
+      }
+      res.json({
+        values: [
+          ['OrderNumber', 'Brand', 'Status', 'Notes', 'AlertReceivedAt'],
+          ['D23906', 'Diesel', 'UNFULFILLED', 'Different brand', freshAlertTs],
+          ['RB23906', 'Reebok', 'UNFULFILLED', 'Different brand', freshAlertTs],
+          ['23906', 'Other', 'UNFULFILLED', 'Bare digits', freshAlertTs],
+        ],
+      });
+      return;
+    }
+    res.status(404).json({ error: 'Unexpected range' });
+  });
+
+  const sheetsServer = await new Promise<ReturnType<typeof mockSheetsApp.listen>>((resolve) => {
+    const s = mockSheetsApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const sheetsPort = (sheetsServer.address() as AddressInfo).port;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = String(input);
+    if (rawUrl.startsWith('http://metadata.google.internal/')) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ access_token: 'e2e-sa-token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    }
+    const rewritten = rawUrl.replace(
+      'https://sheets.googleapis.com',
+      `http://127.0.0.1:${sheetsPort}`
+    );
+    return origFetch(rewritten, init);
+  }) as typeof fetch;
+
+  const srv = await startTestServer({
+    parcelNinjaRequestedMode: 'live',
+    returnGoRequestedMode: 'mock',
+    warehouseSheetId: 'e2e-sheet-id',
+    parcelNinjaProvider: {
+      mode: 'live',
+      verifyAndGetShipmentsForOrder: async (rawOrder, rawEmail) => {
+        if (
+          rawOrder.trim().toUpperCase().replace(/^#/, '') === 'J23906' &&
+          rawEmail.trim().toLowerCase() === 'buyer@example.co.za'
+        ) {
+          return {
+            ok: true,
+            orderNumber: 'J23906',
+            verifiedEmail: 'buyer@example.co.za',
+            section: {
+              meta: {
+                sourceName: 'ParcelNinja',
+                status: 'available',
+                lastUpdatedAt: '2026-12-06T08:00:00Z',
+                servedFromCache: false,
+                statusMessage: null,
+                demoMode: false,
+              },
+              shipments: [
+                {
+                  shipmentReference: 'SHP-J23906-A',
+                  warehouseStage: 'In picking queue',
+                  shipmentStatus: 'PROCESSING',
+                  courierName: 'DPD Laser',
+                  trackingNumber: null,
+                  trackingUrl: null,
+                  deliveryEstimate: null,
+                  lastUpdatedAt: '2026-12-06T08:00:00Z',
+                  items: [{ title: 'Jeep Workshirt', sku: 'A056-J1871113', quantity: 1 }],
+                  events: [],
+                },
+                {
+                  shipmentReference: 'SHP-J23906-B',
+                  warehouseStage: 'In picking queue',
+                  shipmentStatus: 'PROCESSING',
+                  courierName: 'DPD Laser',
+                  trackingNumber: null,
+                  trackingUrl: null,
+                  deliveryEstimate: null,
+                  lastUpdatedAt: '2026-12-06T08:00:00Z',
+                  items: [{ title: 'Jeep Cargo Shorts', sku: 'A056-J1871114', quantity: 1 }],
+                  events: [],
+                },
+              ],
+            },
+          };
+        }
+        return { ok: false, reason: 'NOT_MATCHED' };
+      },
+      getShipmentsForVerifiedOrder: async () => ({
+        meta: {
+          sourceName: 'ParcelNinja',
+          status: 'empty',
+          lastUpdatedAt: null,
+          servedFromCache: false,
+          statusMessage: null,
+          demoMode: false,
+        },
+        shipments: [],
+      }),
+    },
+  });
+
+  try {
+    // 1. Unverified request must NOT read Google Sheets at all
+    const failRes = await fetch(`${srv.baseUrl}/api/orders/view`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderNumber: 'J23906', email: 'wrong@example.co.za' }),
+    });
+    assert.equal(failRes.status, 401);
+    assert.equal(sheetsCallCount, 0);
+
+    // 2. Verified request with '#j23906 ' uses backend J23906 + both SHP IDs; ignores D23906/RB23906/23906
+    const okRes = await fetch(`${srv.baseUrl}/api/orders/view`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderNumber: ' #j23906 ', email: 'buyer@example.co.za' }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(sheetsCallCount, 2);
+    const okJson = (await okRes.json()) as ViewOrderResponseDTO;
+    assert.equal(okJson.order.parcelNinja.shipments.length, 2);
+    assert.equal(okJson.order.warehouseNotices.missingItems.length, 1);
+    assert.equal(okJson.order.warehouseNotices.missingItems[0].sku, 'A056-J1871113');
+    assert.equal(okJson.order.warehouseNotices.missingItems[0].quantity, null);
+    assert.equal(okJson.order.warehouseNotices.fulfilmentDelay, null);
+
+    // 3. When UNFULFILLED tab fails, verified order & shipments + Hold/Missing/Investigation result are kept
+    unfulfilledStatusCode = 503;
+    const partialRes = await fetch(`${srv.baseUrl}/api/orders/view`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderNumber: 'J23906', email: 'buyer@example.co.za' }),
+    });
+    assert.equal(partialRes.status, 200);
+    const partialJson = (await partialRes.json()) as ViewOrderResponseDTO;
+    assert.equal(partialJson.order.parcelNinja.shipments.length, 2);
+    assert.equal(partialJson.order.warehouseNotices.missingItems.length, 1);
+    assert.equal(partialJson.order.warehouseNotices.missingItemsCheckStatus, 'available');
+    assert.equal(partialJson.order.warehouseNotices.fulfilmentDelayCheckStatus, 'unavailable');
+    assert.equal(
+      partialJson.order.warehouseNotices.fulfilmentDelayCheckMessage,
+      "We couldn't check warehouse notices right now."
+    );
+  } finally {
+    await srv.close();
+    globalThis.fetch = origFetch;
+    await new Promise<void>((resolve, reject) =>
+      sheetsServer.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+});
+
 
 
 

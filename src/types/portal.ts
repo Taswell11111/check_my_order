@@ -29,7 +29,7 @@ export type CustomerQueryIntent =
   | 'cannot_submit_return';
 
 export interface SectionMetadataDTO {
-  sourceName: 'Order Summary' | 'ParcelNinja' | 'ReturnGO' | 'Freshdesk' | 'Warehouse Notices';
+  sourceName: 'Order Summary' | 'ParcelNinja' | 'ReturnGO' | 'Freshdesk' | 'Warehouse Notices' | 'Shopify';
   status: SectionAvailabilityStatus;
   lastUpdatedAt: string | null;
   servedFromCache: boolean;
@@ -61,6 +61,25 @@ export interface CustomerOrderSummarySectionDTO {
     paymentStatus: FinancialStatus;
     fulfillmentStatus: FulfillmentStatus;
     lineItems: CustomerOrderLineItemDTO[];
+  } | null;
+}
+
+export interface CustomerShopifyProductDTO {
+  title: string;
+  variantTitle: string | null;
+  sku: string | null;
+  quantity: number;
+  imageUrl: string | null;
+  imageAltText: string | null;
+}
+
+export interface CustomerShopifyOrderSectionDTO {
+  meta: SectionMetadataDTO;
+  data: {
+    orderName: string;
+    createdAt: string | null;
+    products: CustomerShopifyProductDTO[];
+    hasNextPage: boolean;
   } | null;
 }
 
@@ -135,7 +154,7 @@ export interface CustomerMissingItemNoticeDTO {
   sku: string;
   shortSku?: string;
   itemTitle: string;
-  quantity: number;
+  quantity: number | null;
   noticeSummary: string;
   reportedAt: string | null;
 }
@@ -157,6 +176,10 @@ export interface CustomerWarehouseNoticesSectionDTO {
   missingItems: CustomerMissingItemNoticeDTO[];
   fulfilmentDelay: CustomerFulfilmentDelayNoticeDTO | null;
   needsReview: boolean;
+  missingItemsCheckStatus?: 'available' | 'empty' | 'unavailable';
+  missingItemsCheckMessage?: string | null;
+  fulfilmentDelayCheckStatus?: 'available' | 'empty' | 'unavailable' | 'stale';
+  fulfilmentDelayCheckMessage?: string | null;
 }
 
 export interface CustomerShipmentNoticeDTO {
@@ -202,6 +225,7 @@ export interface CustomerCombinedOrderDTO {
   demoNotice: string | null;
   supportReply: CustomerSupportReplyDTO;
   orderSummary: CustomerOrderSummarySectionDTO;
+  shopifyOrder?: CustomerShopifyOrderSectionDTO;
   parcelNinja: CustomerParcelNinjaSectionDTO;
   returnGo: CustomerReturnGoSectionDTO;
   warehouseNotices: CustomerWarehouseNoticesSectionDTO;

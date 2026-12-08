@@ -9,14 +9,17 @@ export interface FollowUpTicketMailtoInput {
   customerNotes?: string | null;
 }
 
-export function buildFollowUpTicketMailtoHref(input: FollowUpTicketMailtoInput): string {
-  const fallbackHref = (input.fallbackMailtoHref || '').trim();
+function extractSupportRecipient(
+  supportEmail?: string | null,
+  fallbackMailtoHref?: string
+): string {
+  const fallbackHref = (fallbackMailtoHref || '').trim();
   const mailtoMatch = fallbackHref.match(/^mailto:([^?]*)/i);
-  const recipient = (
-    input.supportEmail ||
-    (mailtoMatch ? mailtoMatch[1] : '') ||
-    ''
-  ).trim();
+  return (supportEmail || (mailtoMatch ? mailtoMatch[1] : '') || '').trim();
+}
+
+export function buildFollowUpTicketMailtoHref(input: FollowUpTicketMailtoInput): string {
+  const recipient = extractSupportRecipient(input.supportEmail, input.fallbackMailtoHref);
 
   const cleanTicket = (input.ticketNumber || '').trim();
   const subject = cleanTicket
@@ -31,6 +34,31 @@ export function buildFollowUpTicketMailtoHref(input: FollowUpTicketMailtoInput):
     input.missingItemsSummary ? `Missing item notice(s): ${input.missingItemsSummary}` : null,
     input.customerNotes?.trim() ? `Customer notes: ${input.customerNotes.trim()}` : null,
   ].filter((line): line is string => Boolean(line));
+
+  return `mailto:${recipient}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(
+    bodyLines.join('\n')
+  )}`;
+}
+
+export function buildReplyDirectlyMailtoHref(input: {
+  supportEmail?: string | null;
+  fallbackMailtoHref?: string;
+  ticketNumber?: string | null;
+  orderNumber: string;
+}): string {
+  const recipient = extractSupportRecipient(input.supportEmail, input.fallbackMailtoHref);
+  const cleanTicket = (input.ticketNumber || '').trim();
+  const subject = cleanTicket
+    ? `Customer Enquiry Portal | Order ${input.orderNumber} (${cleanTicket})`
+    : `Customer Enquiry Portal | Order ${input.orderNumber}`;
+
+  const bodyLines = [
+    `Order number: ${input.orderNumber}`,
+    cleanTicket ? `Freshdesk ticket: ${cleanTicket}` : null,
+    '',
+    'Hi Jeep Apparel Support Team,',
+    '',
+  ].filter((line): line is string => line !== null);
 
   return `mailto:${recipient}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(
     bodyLines.join('\n')

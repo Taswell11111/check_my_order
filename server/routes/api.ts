@@ -37,6 +37,10 @@ import {
 } from '../services/returnGoProvider.ts';
 import { OrderSectionCache } from '../services/sectionCache.ts';
 import { SecretManagerService } from '../services/secretManager.ts';
+import {
+  LiveShopifyMcpProvider,
+  type ShopifyMcpOrderProvider,
+} from '../services/shopifyMcpProvider.ts';
 
 const GENERIC_VERIFICATION_ERROR =
   'We couldn’t verify those details. Check the order number and checkout email.';
@@ -60,6 +64,7 @@ export interface PortalServices {
   config: StoreIntegrationConfig;
   secretManager: SecretManagerService;
   orderProvider: CustomerOrderProvider;
+  shopifyMcpProvider: ShopifyMcpOrderProvider;
   parcelNinjaProvider: ParcelNinjaProvider;
   returnGoProvider: ReturnGoProvider;
   warehouseNoticeProvider: WarehouseNoticeProvider;
@@ -71,6 +76,7 @@ export interface PortalServices {
 
 export function createPortalServices(
   overrideConfig?: Partial<StoreIntegrationConfig> & {
+    shopifyMcpProvider?: ShopifyMcpOrderProvider;
     warehouseNoticeProvider?: WarehouseNoticeProvider;
     parcelNinjaProvider?: ParcelNinjaProvider;
     returnGoProvider?: ReturnGoProvider;
@@ -79,6 +85,7 @@ export function createPortalServices(
 ): PortalServices {
   const baseConfig = loadStoreConfig();
   const {
+    shopifyMcpProvider: customShopifyMcpProvider,
     warehouseNoticeProvider: customWarehouseProvider,
     parcelNinjaProvider: customPnProvider,
     returnGoProvider: customRgProvider,
@@ -94,6 +101,9 @@ export function createPortalServices(
   const isParcelNinjaMock = config.parcelNinjaRequestedMode !== 'live';
 
   const orderProvider: CustomerOrderProvider = new MockOrderSummaryProvider();
+
+  const shopifyMcpProvider: ShopifyMcpOrderProvider =
+    customShopifyMcpProvider || new LiveShopifyMcpProvider(config, secretManager);
 
   const parcelNinjaProvider: ParcelNinjaProvider =
     customPnProvider ||
@@ -117,6 +127,7 @@ export function createPortalServices(
   const aggregator = new OrderAggregationService({
     config,
     orderProvider,
+    shopifyMcpProvider,
     parcelNinjaProvider,
     returnGoProvider,
     warehouseNoticeProvider,
@@ -129,6 +140,7 @@ export function createPortalServices(
     config,
     secretManager,
     orderProvider,
+    shopifyMcpProvider,
     parcelNinjaProvider,
     returnGoProvider,
     warehouseNoticeProvider,
@@ -469,10 +481,10 @@ export function createApiRouter(services: PortalServices): Router {
       {
         id: 'warehouse-sheets-notices',
         category: 'warehouse_notices',
-        label: 'Restricted Google Sheet (Missing item & Fulfilment delay notices)',
+        label: 'Restricted Google Sheet (Hold/Missing/Investigation & UNFULFILLED tabs)',
         status: sheetsAccessible ? 'configured' : 'missing',
         detail: sheetsAccessible
-          ? `Read-only Sheets API access verified for spreadsheet ${config.warehouseSheetId}.`
+          ? `Read-only Sheets API access verified for spreadsheet ${config.warehouseSheetId} ('Hold/Missing/Investigation'!A:J and 'UNFULFILLED'!A:G).`
           : `Runtime identity does not currently have spreadsheets.readonly Viewer access to sheet ${config.warehouseSheetId} (requires ${config.portalServiceAccountEmail} runtime).`,
         requiredForLive: true,
       },

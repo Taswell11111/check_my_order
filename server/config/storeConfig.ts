@@ -14,6 +14,7 @@ export interface StoreIntegrationConfig {
   sectionCacheTtlMs: number;
   returnGoBaseUrl: string;
   parcelNinjaBaseUrl: string;
+  shopifyMcpUrl: string;
   /** Private server-side store UUID for Jeep Apparel ONLY; never exposed to browser. */
   parcelNinjaStoreId: string | null;
   /** Read-only Freshdesk support lookup scoped strictly to eComplete Customer Service Team (24000009265) and Jeep Apparel (24000009038). */
@@ -21,7 +22,7 @@ export interface StoreIntegrationConfig {
   freshdeskCsGroupId: number;
   freshdeskJeepGroupId: number;
   supportEmail: string | null;
-  /** Restricted Google Sheet warehouse email notices config (read-only). */
+  /** Restricted Google Sheet warehouse notices config (read-only). */
   warehouseSheetId: string;
   warehouseSheetGid: number;
   warehouseAllowedSenders: string[];
@@ -91,6 +92,7 @@ export function loadStoreConfig(): StoreIntegrationConfig {
     parcelNinjaBaseUrl: (
       process.env.PARCELNINJA_BASE_URL || 'https://storeapi.parcelninja.com/api/v1'
     ).trim(),
+    shopifyMcpUrl: 'https://shopify-jeepnew-readonly-med4zejlza-bq.a.run.app/mcp',
     parcelNinjaStoreId,
     freshdeskDomain: (process.env.FRESHDESK_DOMAIN || 'ecomplete.freshdesk.com').trim(),
     freshdeskCsGroupId: Number.isFinite(parsedFreshdeskGroup)

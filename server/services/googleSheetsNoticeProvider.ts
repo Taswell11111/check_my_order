@@ -3,6 +3,7 @@ import type {
   CustomerMissingItemNoticeDTO,
   CustomerShipmentDTO,
   CustomerWarehouseNoticesSectionDTO,
+  FulfillmentStatus,
 } from '../../src/types/portal.ts';
 import type { StoreIntegrationConfig } from '../config/storeConfig.ts';
 import { deriveShortSku } from './parcelNinjaProvider.ts';
@@ -35,6 +36,7 @@ export interface WarehouseNoticeProvider {
     orderNumber: string;
     shipments: CustomerShipmentDTO[];
     paidDateIso?: string | null;
+    orderFulfillmentStatus?: FulfillmentStatus | null;
     now?: Date;
   }): Promise<CustomerWarehouseNoticesSectionDTO>;
   isAccessLikelyConfigured(): Promise<boolean>;
@@ -42,10 +44,8 @@ export interface WarehouseNoticeProvider {
   clearSyncedCache?(): void;
 }
 
-const SHORTAGE_INDICATOR_REGEX =
-  /\b(unable to locate the missing items|unable to locate|could not locate|short[- ]?shipped|shortage|missing items?|not available|out of stock|shortfall)\b/i;
-
 const SA_TIMEZONE = 'Africa/Johannesburg';
+const UNAVAILABLE_NOTICE_MESSAGE = "We couldn't check warehouse notices right now.";
 
 export function formatSaCalendarDay(date: Date): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -60,588 +60,602 @@ export function formatSaCalendarDay(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-export function extractSenderEmailAddress(rawFrom: string): string {
-  const trimmed = (rawFrom || '').trim();
-  const angle = trimmed.match(/<([^<>\s]+@[^<>\s]+)>/);
-  if (angle) return angle[1].trim().toLowerCase();
-  const bare = trimmed.match(/\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i);
-  return bare ? bare[1].trim().toLowerCase() : '';
-}
-
-export function normalizeWarehouseBody(rawBody: string): string {
-  return (rawBody || '')
-    .replace(/\r\n/g, '\n')
-    .replace(/<(br|\/p|\/div|\/li|\/tr|\/h\d)\b[^>]*>/gi, '\n')
-    .replace(/<(p|div|li|tr|h\d)\b[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;|&#160;/gi, ' ')
-    .replace(/&ndash;|&mdash;|&#8211;|&#8212;/gi, '-')
-    .replace(/&amp;/gi, '&')
-    .replace(/[\u2012\u2013\u2014\u2015]/g, '-')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-function normalizeSubjectForAlertMatch(rawSubject: string): string {
-  let s = (rawSubject || '').trim();
-  // Strip wrappers such as "Re: ", "Fwd: ", "[#918309] "
-  for (let i = 0; i < 6; i++) {
-    const next = s
-      .replace(/^(?:re|fw|fwd)\s*:\s*/i, '')
-      .replace(/^\[#?\d+\]\s*/i, '')
-      .trim();
-    if (next === s) break;
-    s = next;
-  }
-  return s;
-}
-
-/**
- * Parses reliable date/time from Sheet column D + optional quoted header time in Body.
- * Handles `dd/MM/yyyy` (without time), `dd/MM/yyyy HH:mm`, `yyyy-MM-dd`, ISO, or RFC dates.
- * Returns null when malformed so callers never fabricate a match from a broken date.
- */
-export function parseReliableAlertTimestamp(
-  rawDate: string,
-  normalizedBody: string
-): { calendarDaySa: string; sortMs: number; hasExplicitTime: boolean } | null {
-  const trimmed = (rawDate || '').trim();
-  if (!trimmed) return null;
-
-  let calendarDaySa: string | null = null;
-  let baseMs: number | null = null;
-  let hasExplicitTime = false;
-
-  const dmy = trimmed.match(
-    /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
-  );
-  if (dmy) {
-    const day = Number(dmy[1]);
-    const month = Number(dmy[2]);
-    const year = Number(dmy[3]);
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const probe = new Date(Date.UTC(year, month - 1, day));
-    if (
-      probe.getUTCFullYear() !== year ||
-      probe.getUTCMonth() !== month - 1 ||
-      probe.getUTCDate() !== day
-    ) {
-      return null;
-    }
-    const yyyy = String(year).padStart(4, '0');
-    const mm = String(month).padStart(2, '0');
-    const dd = String(day).padStart(2, '0');
-    calendarDaySa = `${yyyy}-${mm}-${dd}`;
-    if (dmy[4] !== undefined && dmy[5] !== undefined) {
-      const hh = Number(dmy[4]);
-      const min = Number(dmy[5]);
-      const ss = Number(dmy[6] || '0');
-      if (hh > 23 || min > 59 || ss > 59) return null;
-      hasExplicitTime = true;
-      baseMs = Date.parse(
-        `${yyyy}-${mm}-${dd}T${String(hh).padStart(2, '0')}:${String(min).padStart(2, '0')}:${String(ss).padStart(2, '0')}+02:00`
-      );
-    } else {
-      baseMs = Date.parse(`${yyyy}-${mm}-${dd}T00:00:00+02:00`);
-    }
-  } else {
-    const parsed = Date.parse(trimmed);
-    if (Number.isNaN(parsed)) return null;
-    baseMs = parsed;
-    calendarDaySa = formatSaCalendarDay(new Date(parsed));
-    hasExplicitTime = /\d{1,2}:\d{2}/.test(trimmed);
-  }
-
-  // Check if Body has a reliable original send time (e.g. "Sent: 05/12/2026 08:00" or "Date: ... 08:00")
-  if (!hasExplicitTime && calendarDaySa) {
-    const quotedTime = normalizedBody.match(
-      /(?:sent|date|at)\s*[: ]\s*[^\n]*?\b(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?\b/i
-    );
-    if (quotedTime) {
-      let hh = Number(quotedTime[1]);
-      const min = Number(quotedTime[2]);
-      const ss = Number(quotedTime[3] || '0');
-      const ampm = quotedTime[4]?.toLowerCase();
-      if (ampm === 'pm' && hh < 12) hh += 12;
-      if (ampm === 'am' && hh === 12) hh = 0;
-      if (hh <= 23 && min <= 59 && ss <= 59) {
-        hasExplicitTime = true;
-        baseMs = Date.parse(
-          `${calendarDaySa}T${String(hh).padStart(2, '0')}:${String(min).padStart(2, '0')}:${String(ss).padStart(2, '0')}+02:00`
-        );
-      }
-    }
-  }
-
-  if (baseMs === null || Number.isNaN(baseMs) || !calendarDaySa) return null;
-  return { calendarDaySa, sortMs: baseMs, hasExplicitTime };
-}
-
-/**
- * Deterministic shipment-block parser for Missing Item warehouse notices (Brief Section 3).
- * - Filters column B (`From`) against approved senders.
- * - Segments each email strictly by `SHP-...` block so adjacent shipments (`F610`: J23919 & J23906)
- *   never cross-contaminate SKUs or quantities.
- * - Joins exact full SKU to the verified shipment's items list and validates positive integer qty.
- * - Deduplicates repeated/forwarded copies without summing quantities; flags conflicts for review.
- */
-export function parseMissingItemNoticesFromRows(params: {
-  rows: SheetEmailRow[];
-  shipments: CustomerShipmentDTO[];
-  allowedSenders: string[];
-}): {
-  missingItems: CustomerMissingItemNoticeDTO[];
-  needsReview: boolean;
-} {
-  const allowedSet = new Set(params.allowedSenders.map((s) => s.trim().toLowerCase()));
-  const shipmentByRef = new Map<string, CustomerShipmentDTO>();
-  for (const s of params.shipments) {
-    const ref = s.shipmentReference.trim().toUpperCase();
-    if (/^SHP-[A-Z0-9-]+$/.test(ref)) {
-      shipmentByRef.set(ref, s);
-    }
-  }
-
-  if (shipmentByRef.size === 0) {
-    return { missingItems: [], needsReview: false };
-  }
-
-  const evidenceByShpAndSku = new Map<
-    string,
-    {
-      shipmentReference: string;
-      sku: string;
-      itemTitle: string;
-      quantities: Set<number>;
-      reportedAt: string | null;
-    }
-  >();
-  let needsReview = false;
-
-  for (const row of params.rows) {
-    if (allowedSet.size > 0) {
-      const fromEmail = extractSenderEmailAddress(row.from);
-      if (!fromEmail || !allowedSet.has(fromEmail)) continue;
-    }
-
-    const body = normalizeWarehouseBody(row.body);
-    if (!body || !SHORTAGE_INDICATOR_REGEX.test(body)) continue;
-
-    // Split into shipment blocks starting at each SHP- reference boundary
-    const shpMatches = Array.from(body.matchAll(/\b(SHP-[A-Z0-9-]+)\b/gi));
-    if (shpMatches.length === 0) continue;
-
-    for (let i = 0; i < shpMatches.length; i++) {
-      const currentMatch = shpMatches[i];
-      const shpRef = currentMatch[1].toUpperCase();
-      const targetShipment = shipmentByRef.get(shpRef);
-      if (!targetShipment) continue;
-
-      const blockStart = currentMatch.index ?? 0;
-      const nextBlockStart =
-        i + 1 < shpMatches.length ? (shpMatches[i + 1].index ?? body.length) : body.length;
-      const rawBlock = body.slice(blockStart, nextBlockStart);
-
-      // Trim block before common email signature / disclaimer markers
-      const signatureCut = rawBlock.search(
-        /\n\s*(?:kind regards|regards|thanks|thank you|warm regards|please note|confidentiality|sent from|--\s*$)/i
-      );
-      const block = signatureCut > 0 ? rawBlock.slice(0, signatureCut).trim() : rawBlock.trim();
-
-      // Skip blocks describing a canceled outbound rather than a missing SKU line
-      if (/\b(?:cancel(?:led|ed)|outbound\s+cancel)/i.test(block) && !/\bSKU\b/i.test(block)) {
-        continue;
-      }
-
-      // Extract SKU and QTY pairs inside THIS block (same line or across lines)
-      const skuMatches = Array.from(
-        block.matchAll(/\bSKU\s*[:#-]*\s*([A-Z0-9][A-Z0-9_-]{3,32})\b/gi)
-      );
-      if (skuMatches.length === 0) {
-        // Fallback: check if any SKU (or shortSku) from this verified shipment appears in the SHP- block
-        const directItemMatches = targetShipment.items.filter((item) => {
-          const full = item.sku.trim().toUpperCase();
-          const short = (item.shortSku || deriveShortSku(full) || '').trim().toUpperCase();
-          const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const fullHit = full && new RegExp(`(?<![A-Z0-9])${escapeRe(full)}(?![A-Z0-9])`, 'i').test(block);
-          const shortHit = short && new RegExp(`(?<![A-Z0-9])${escapeRe(short)}(?![A-Z0-9])`, 'i').test(block);
-          return Boolean(fullHit || shortHit);
-        });
-
-        if (directItemMatches.length > 0) {
-          const parsedDate = parseReliableAlertTimestamp(row.date, body);
-          const reportedAt = parsedDate
-            ? new Date(parsedDate.sortMs).toISOString()
-            : row.date.trim() || null;
-          for (const matchedItem of directItemMatches) {
-            const skuToken = matchedItem.sku.trim().toUpperCase();
-            const qtyMatch = block.match(/\b(?:QTY|QUANTITY)\s*[:#-]*\s*(\d+)\b/i);
-            const parsedQty = qtyMatch ? Number.parseInt(qtyMatch[1], 10) : 1;
-            if (!Number.isInteger(parsedQty) || parsedQty <= 0 || parsedQty > matchedItem.quantity) {
-              needsReview = true;
-              continue;
-            }
-            const key = `${shpRef}::${skuToken}`;
-            const existing = evidenceByShpAndSku.get(key);
-            if (!existing) {
-              evidenceByShpAndSku.set(key, {
-                shipmentReference: shpRef,
-                sku: matchedItem.sku,
-                itemTitle: matchedItem.title,
-                quantities: new Set([parsedQty]),
-                reportedAt,
-              });
-            } else {
-              existing.quantities.add(parsedQty);
-            }
-          }
-          continue;
-        }
-
-        // Explicit shortage mention on this SHP- block without parseable SKU requires review
-        if (/\b(?:missing|unable to locate|could not locate|shortage)\b/i.test(block)) {
-          needsReview = true;
-        }
-        continue;
-      }
-
-      for (let k = 0; k < skuMatches.length; k++) {
-        const skuToken = skuMatches[k][1].trim().toUpperCase();
-        if (skuToken === shpRef || skuToken.startsWith('SHP-')) continue;
-
-        const subStart = skuMatches[k].index ?? 0;
-        const subEnd =
-          k + 1 < skuMatches.length ? (skuMatches[k + 1].index ?? block.length) : block.length;
-        const skuSlice = block.slice(subStart, subEnd);
-
-        const qtyMatch = skuSlice.match(/\b(?:QTY|QUANTITY)\s*[:#-]*\s*(\d+)\b/i);
-        const parsedQty = qtyMatch ? Number.parseInt(qtyMatch[1], 10) : 1;
-        if (!Number.isInteger(parsedQty) || parsedQty <= 0) {
-          needsReview = true;
-          continue;
-        }
-
-        // Exact full SKU join against this verified shipment's items
-        const matchedItem = targetShipment.items.find(
-          (item) => item.sku.trim().toUpperCase() === skuToken
-        );
-        if (!matchedItem) {
-          needsReview = true;
-          continue;
-        }
-        if (parsedQty > matchedItem.quantity) {
-          needsReview = true;
-          continue;
-        }
-
-        const key = `${shpRef}::${skuToken}`;
-        const existing = evidenceByShpAndSku.get(key);
-        const parsedDate = parseReliableAlertTimestamp(row.date, body);
-        const reportedAt = parsedDate
-          ? new Date(parsedDate.sortMs).toISOString()
-          : row.date.trim() || null;
-
-        if (!existing) {
-          evidenceByShpAndSku.set(key, {
-            shipmentReference: shpRef,
-            sku: matchedItem.sku,
-            itemTitle: matchedItem.title,
-            quantities: new Set([parsedQty]),
-            reportedAt,
-          });
-        } else {
-          // Deduplicate identical forwarded/quoted copies; track differing quantities as conflict
-          existing.quantities.add(parsedQty);
-        }
-      }
-    }
-  }
-
-  const missingItems: CustomerMissingItemNoticeDTO[] = [];
-  for (const entry of evidenceByShpAndSku.values()) {
-    if (entry.quantities.size !== 1) {
-      needsReview = true;
-      continue;
-    }
-    const qty = Array.from(entry.quantities)[0];
-    missingItems.push({
-      shipmentReference: entry.shipmentReference,
-      sku: entry.sku,
-      shortSku: deriveShortSku(entry.sku),
-      itemTitle: entry.itemTitle,
-      quantity: qty,
-      noticeSummary: `Confirmed missing from parcel ${entry.shipmentReference}: ${qty} × ${entry.sku}`,
-      reportedAt: entry.reportedAt,
-    });
-  }
-
-  return { missingItems, needsReview };
-}
-
-/**
- * Deterministic Unfulfilled Alert parser (Brief Section 3).
- * - Filters strictly to today's South African calendar day (`Africa/Johannesburg`).
- * - Matches subject prefix `IMPORTANT | Jeep Apparel South Africa:` (after stripping Re:/[#id] wrappers).
- * - Selects newest qualifying alert for today; fails closed (unavailable/needsReview) if ambiguous or malformed.
- * - Segments Body on exact order boundaries and requires exact `status: UNFULFILLED` (never `FULFILLMENT_NOT_REQUIRED`).
- * - Suppresses delay ONLY when ParcelNinja shipments verifiably cover fulfilment of the whole order.
- */
-function parsePlacedOrPaidDate(
-  matchedBlock: string,
-  fallbackIso?: string | null
-): { paidDateIso: string; paidDateLabel: string; saDay: string } | null {
-  let parsedMs: number | null = null;
-  const placedMatch = matchedBlock.match(
-    /\b(?:placed|paid|ordered|payment(?:\s+date)?)\s*[:\-]?\s*(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{4})\b/i
-  );
-  if (placedMatch) {
-    const raw = placedMatch[1].trim();
-    const dmy = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    if (dmy) {
-      const dd = dmy[1].padStart(2, '0');
-      const mm = dmy[2].padStart(2, '0');
-      const yyyy = dmy[3];
-      const ms = Date.parse(`${yyyy}-${mm}-${dd}T12:00:00+02:00`);
-      if (!Number.isNaN(ms)) parsedMs = ms;
-    } else {
-      const ms = Date.parse(raw.includes('T') ? raw : `${raw} 12:00:00 UTC`);
-      if (!Number.isNaN(ms)) parsedMs = ms;
-    }
-  }
-
-  if (parsedMs === null && fallbackIso) {
-    const ms = Date.parse(fallbackIso);
-    if (!Number.isNaN(ms)) parsedMs = ms;
-  }
-
-  if (parsedMs === null) return null;
-  const dateObj = new Date(parsedMs);
-  const saDay = formatSaCalendarDay(dateObj);
-  const paidDateLabel = new Intl.DateTimeFormat('en-ZA', {
+function formatPaidDateLabel(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: SA_TIMEZONE,
     day: '2-digit',
     month: 'short',
     year: 'numeric',
-  }).format(dateObj);
-
-  return {
-    paidDateIso: dateObj.toISOString(),
-    paidDateLabel,
-    saDay,
-  };
+  }).formatToParts(date);
+  const d = parts.find((p) => p.type === 'day')?.value;
+  const m = parts.find((p) => p.type === 'month')?.value;
+  const y = parts.find((p) => p.type === 'year')?.value;
+  return d && m && y ? `${d} ${m} ${y}` : formatSaCalendarDay(date);
 }
 
-export function countWorkingDaysSinceSaDay(fromSaDay: string, now: Date): number | null {
-  const fromMatch = fromSaDay.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const todaySa = formatSaCalendarDay(now);
-  const toMatch = todaySa.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!fromMatch || !toMatch) return null;
+function countSaWorkingDaysBetween(startDate: Date, endDate: Date): number {
+  const startDay = formatSaCalendarDay(startDate);
+  const endDay = formatSaCalendarDay(endDate);
+  if (endDay <= startDay) return 0;
 
-  const cursor = new Date(
-    Date.UTC(Number(fromMatch[1]), Number(fromMatch[2]) - 1, Number(fromMatch[3]))
-  );
-  const end = new Date(Date.UTC(Number(toMatch[1]), Number(toMatch[2]) - 1, Number(toMatch[3])));
-  if (cursor >= end) return 0;
-
+  let cursor = new Date(`${startDay}T12:00:00Z`);
+  const target = new Date(`${endDay}T12:00:00Z`);
   let workingDays = 0;
-  let guard = 0;
-  while (cursor < end && guard < 3650) {
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
+
+  while (cursor.getTime() < target.getTime()) {
+    cursor = new Date(cursor.getTime() + 86_400_000);
     const dow = cursor.getUTCDay();
-    if (dow >= 1 && dow <= 5) {
-      workingDays++;
+    if (dow !== 0 && dow !== 6) {
+      workingDays += 1;
     }
-    guard++;
   }
   return workingDays;
 }
 
-export function parseFulfilmentDelayNoticeFromRows(params: {
-  rows: SheetEmailRow[];
-  orderNumber: string;
+/**
+ * Parses timestamps in Google Sheets 'UNFULFILLED'!E (`Alert Received At`) formatted values.
+ * Supports ISO-8601, `YYYY-MM-DD HH:mm(:ss)`, `DD/MM/YYYY HH:mm(:ss)`, and `DD/MM/YYYY` / `YYYY-MM-DD`.
+ * Bare dates/times without timezone offset are interpreted in Africa/Johannesburg (+02:00).
+ */
+export function parseSheetAlertTimestamp(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+
+  // ISO with explicit Z or +/-HH:MM timezone
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+    const ms = Date.parse(trimmed);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  // YYYY-MM-DD[ T]HH:mm(:ss)?
+  const isoLocalMatch = trimmed.match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/
+  );
+  if (isoLocalMatch) {
+    const [, yyyy, mm, dd, hh, min, ss = '00'] = isoLocalMatch;
+    const ms = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}+02:00`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  // DD/MM/YYYY with optional HH:mm(:ss)?
+  const dmyMatch = trimmed.match(
+    /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const month = Number(dmyMatch[2]);
+    const year = Number(dmyMatch[3]);
+    const hh = dmyMatch[4] ? Number(dmyMatch[4]) : 0;
+    const min = dmyMatch[5] ? Number(dmyMatch[5]) : 0;
+    const ss = dmyMatch[6] ? Number(dmyMatch[6]) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hh > 23 || min > 59 || ss > 59) {
+      return null;
+    }
+    const iso = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(
+      day
+    ).padStart(2, '0')}T${String(hh).padStart(2, '0')}:${String(min).padStart(2, '0')}:${String(
+      ss
+    ).padStart(2, '0')}+02:00`;
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return null;
+    const check = new Date(ms + 2 * 3600_000);
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() + 1 !== month ||
+      check.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return ms;
+  }
+
+  // Date-only YYYY-MM-DD
+  const dateOnly = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnly) {
+    const ms = Date.parse(`${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00+02:00`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  const fallbackMs = Date.parse(trimmed);
+  return Number.isNaN(fallbackMs) ? null : fallbackMs;
+}
+
+function normalizeExactOrderNumber(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/^#/, '');
+}
+
+function isUnfulfilledHeaderRow(row: unknown[]): boolean {
+  const colA = String(row[0] ?? '').trim().toLowerCase();
+  const colC = String(row[2] ?? '').trim().toLowerCase();
+  const colE = String(row[4] ?? '').trim().toLowerCase();
+  return (
+    colA === 'order number' ||
+    colA === 'ordernumber' ||
+    colA === 'order' ||
+    colC === 'status' ||
+    colE === 'alert received at' ||
+    colE === 'alertreceivedat'
+  );
+}
+
+function isMissingHeaderRow(row: unknown[]): boolean {
+  const colB = String(row[1] ?? '').trim().toLowerCase();
+  const colC = String(row[2] ?? '').trim().toLowerCase();
+  const colG = String(row[6] ?? '').trim().toLowerCase();
+  return (
+    colB === 'shipment id' ||
+    colB === 'shipmentid' ||
+    colC === 'sku' ||
+    colG === 'resolved'
+  );
+}
+
+function isFulfilmentContradictingUnfulfilled(
+  shipments: CustomerShipmentDTO[],
+  orderFulfillmentStatus?: FulfillmentStatus | null
+): boolean {
+  const shipmentsFulfilled =
+    shipments.length > 0 &&
+    shipments.every((s) =>
+      ['DELIVERED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'FULFILLED', 'AWAITING_COURIER'].includes(
+        s.shipmentStatus
+      )
+    );
+  const summaryFulfilled = Boolean(
+    orderFulfillmentStatus &&
+      [
+        'FULFILLED',
+        'DELIVERED',
+        'IN_TRANSIT',
+        'OUT_FOR_DELIVERY',
+        'AWAITING_COLLECTION',
+      ].includes(orderFulfillmentStatus)
+  );
+  return shipmentsFulfilled || summaryFulfilled;
+}
+
+export function evaluateMissingItemsFromTabValues(params: {
+  values: unknown[][];
   shipments: CustomerShipmentDTO[];
-  missingItems: CustomerMissingItemNoticeDTO[];
-  allowedSenders: string[];
-  paidDateIso?: string | null;
-  now?: Date;
-}): {
-  status: 'available' | 'empty' | 'unavailable';
-  notice: CustomerFulfilmentDelayNoticeDTO | null;
-  needsReview: boolean;
-} {
-  const allowedSet = new Set(params.allowedSenders.map((s) => s.trim().toLowerCase()));
-  const todaySa = formatSaCalendarDay(params.now || new Date());
-  const targetOrder = params.orderNumber.trim().toUpperCase().replace(/^#/, '');
+}): CustomerMissingItemNoticeDTO[] {
+  if (!Array.isArray(params.values) || params.values.length === 0) return [];
 
-  type QualifyingAlert = {
-    sortMs: number;
-    hasExplicitTime: boolean;
-    calendarDaySa: string;
-    body: string;
-    dedupeHash: string;
-  };
+  const shipmentRefs = new Set(
+    params.shipments.map((s) => s.shipmentReference.trim().toUpperCase()).filter(Boolean)
+  );
+  if (shipmentRefs.size === 0) return [];
 
-  const todayAlerts: QualifyingAlert[] = [];
+  const deduped = new Map<string, CustomerMissingItemNoticeDTO>();
 
-  for (const row of params.rows) {
-    if (allowedSet.size > 0) {
-      const fromEmail = extractSenderEmailAddress(row.from);
-      if (!fromEmail || !allowedSet.has(fromEmail)) continue;
-    }
+  for (let i = 0; i < params.values.length; i++) {
+    const r = params.values[i];
+    if (!Array.isArray(r)) continue;
+    if (i === 0 && isMissingHeaderRow(r)) continue;
 
-    const normSubj = normalizeSubjectForAlertMatch(row.subject);
-    if (!/^IMPORTANT\s*\|\s*Jeep Apparel South Africa\s*:/i.test(normSubj)) {
-      continue;
-    }
+    const shpRef = String(r[1] ?? '').trim().toUpperCase();
+    const sku = String(r[2] ?? '').trim().toUpperCase();
+    const rawResolved = r[6];
+    const resolvedStr = typeof rawResolved === 'string' ? rawResolved.trim() : '';
+    const isExplicitlyUnresolved = rawResolved === false || resolvedStr === 'FALSE';
 
-    const body = normalizeWarehouseBody(row.body);
-    const parsedTime = parseReliableAlertTimestamp(row.date, body);
-    if (!parsedTime) {
-      // Malformed date on a matching-subject alert
-      const likelyToday = row.date.includes(todaySa) || body.includes(todaySa);
-      if (likelyToday) {
-        return { status: 'unavailable', notice: null, needsReview: true };
+    if (!shpRef || !sku) continue;
+    if (!shipmentRefs.has(shpRef)) continue;
+    // Only show rows where Resolved (G) is explicitly FALSE. Never treat blanks as unresolved.
+    if (!isExplicitlyUnresolved) continue;
+
+    const qtyRaw = String(r[3] ?? '').trim();
+    const qtyNum = qtyRaw !== '' ? Number(qtyRaw) : NaN;
+    const quantity = Number.isInteger(qtyNum) && qtyNum > 0 ? qtyNum : null;
+
+    const dedupeKey = `${shpRef}::${sku}`;
+    const existing = deduped.get(dedupeKey);
+    if (existing) {
+      if (existing.quantity === null && quantity !== null) {
+        existing.quantity = quantity;
+        existing.noticeSummary = `Missing item noted on parcel ${shpRef}: ${quantity} × ${sku}`;
       }
       continue;
     }
 
-    if (parsedTime.calendarDaySa !== todaySa) {
-      continue;
+    let itemTitle = sku;
+    for (const s of params.shipments) {
+      const foundItem = s.items.find((it) => it.sku.trim().toUpperCase() === sku);
+      if (foundItem) {
+        itemTitle = foundItem.title;
+        break;
+      }
     }
 
-    todayAlerts.push({
-      sortMs: parsedTime.sortMs,
-      hasExplicitTime: parsedTime.hasExplicitTime,
-      calendarDaySa: parsedTime.calendarDaySa,
-      body,
-      dedupeHash: `${parsedTime.sortMs}::${body}`,
+    deduped.set(dedupeKey, {
+      shipmentReference: shpRef,
+      sku,
+      shortSku: deriveShortSku(sku),
+      itemTitle,
+      quantity,
+      noticeSummary:
+        quantity !== null
+          ? `Missing item noted on parcel ${shpRef}: ${quantity} × ${sku}`
+          : `Missing item noted on parcel ${shpRef}: ${sku}`,
+      reportedAt: null,
     });
   }
 
-  if (todayAlerts.length === 0) {
-    return { status: 'empty', notice: null, needsReview: false };
+  return Array.from(deduped.values());
+}
+
+export function evaluateUnfulfilledFromTabValues(params: {
+  values: unknown[][];
+  orderNumber: string;
+  shipments: CustomerShipmentDTO[];
+  paidDateIso?: string | null;
+  orderFulfillmentStatus?: FulfillmentStatus | null;
+  now: Date;
+}): {
+  status: 'available' | 'empty' | 'unavailable';
+  notice: CustomerFulfilmentDelayNoticeDTO | null;
+} {
+  const rows = (params.values || []).filter((r, idx) => {
+    if (!Array.isArray(r)) return false;
+    if (idx === 0 && isUnfulfilledHeaderRow(r)) return false;
+    return r.some((cell) => String(cell ?? '').trim() !== '');
+  });
+
+  if (rows.length === 0) {
+    return { status: 'empty', notice: null };
   }
 
-  // Deduplicate identical copies
-  const uniqueAlerts = Array.from(
-    new Map(todayAlerts.map((a) => [a.dedupeHash, a])).values()
-  );
-
-  // If multiple distinct same-day alerts lack explicit timestamps, cannot safely order them -> unavailable/needsReview
-  if (uniqueAlerts.length > 1 && uniqueAlerts.some((a) => !a.hasExplicitTime)) {
-    return { status: 'unavailable', notice: null, needsReview: true };
+  const targetOrderNumber = normalizeExactOrderNumber(params.orderNumber);
+  if (!targetOrderNumber) {
+    return { status: 'empty', notice: null };
   }
 
-  uniqueAlerts.sort((a, b) => b.sortMs - a.sortMs);
-  const newest = uniqueAlerts[0];
+  const matchingRows = rows.filter((r) => {
+    const ordNum = normalizeExactOrderNumber(r[0]);
+    const status = String(r[2] ?? '').trim().toUpperCase();
+    return Boolean(ordNum) && ordNum === targetOrderNumber && status === 'UNFULFILLED';
+  });
 
-  // Check for conflicting ties at exact same timestamp
-  if (uniqueAlerts.length > 1 && uniqueAlerts[1].sortMs === newest.sortMs) {
-    return { status: 'unavailable', notice: null, needsReview: true };
+  if (matchingRows.length === 0) {
+    // Note: No matching row does NOT prove the order was fulfilled.
+    return { status: 'empty', notice: null };
   }
 
-  // Validate newest alert isn't malformed (must contain recognizable order/status lines)
-  if (!newest.body || !/\bstatus\s*:/i.test(newest.body)) {
-    return { status: 'unavailable', notice: null, needsReview: true };
+  if (isFulfilmentContradictingUnfulfilled(params.shipments, params.orderFulfillmentStatus)) {
+    return { status: 'empty', notice: null };
   }
 
-  // Segment on exact order block boundaries (e.g. "J23128" or "#J23128")
-  const orderHeaderRegex = /(?:^|\n)\s*(?:#?([A-Z]{1,4}\d{3,10}))\b/g;
-  const matches = Array.from(newest.body.matchAll(orderHeaderRegex));
-  let matchedBlock: string | null = null;
-
-  for (let i = 0; i < matches.length; i++) {
-    const candidateOrder = matches[i][1].toUpperCase();
-    if (candidateOrder !== targetOrder) continue;
-    const start = matches[i].index ?? 0;
-    const end = i + 1 < matches.length ? (matches[i + 1].index ?? newest.body.length) : newest.body.length;
-    matchedBlock = newest.body.slice(start, end);
-    break;
+  let newestMatchMs: number | null = null;
+  for (const r of matchingRows) {
+    const ts = parseSheetAlertTimestamp(r[4]);
+    if (ts !== null && (newestMatchMs === null || ts > newestMatchMs)) {
+      newestMatchMs = ts;
+    }
   }
 
-  if (!matchedBlock) {
-    return { status: 'empty', notice: null, needsReview: false };
+  const alertDateObj = newestMatchMs !== null ? new Date(newestMatchMs) : null;
+  const alertDate = alertDateObj
+    ? formatSaCalendarDay(alertDateObj)
+    : formatSaCalendarDay(params.now);
+  const alertTimestampIso = alertDateObj ? alertDateObj.toISOString() : null;
+
+  let paidDateIso: string | null = null;
+  let paidDateLabel: string | null = null;
+  let workingDaysElapsed: number | null = null;
+  let moreThanThreeWorkingDays = false;
+
+  if (params.paidDateIso) {
+    const paidMs = Date.parse(params.paidDateIso);
+    if (!Number.isNaN(paidMs)) {
+      const paidDate = new Date(paidMs);
+      paidDateIso = paidDate.toISOString();
+      paidDateLabel = formatPaidDateLabel(paidDate);
+      workingDaysElapsed = countSaWorkingDaysBetween(paidDate, params.now);
+      moreThanThreeWorkingDays = workingDaysElapsed > 3;
+    }
   }
-
-  // Exact status: UNFULFILLED match (explicitly excludes FULFILLMENT_NOT_REQUIRED)
-  const statusMatch = matchedBlock.match(/\bstatus\s*:\s*([A-Z0-9_]+)\b/i);
-  if (!statusMatch) {
-    return { status: 'unavailable', notice: null, needsReview: true };
-  }
-
-  const exactStatus = statusMatch[1].trim().toUpperCase();
-  if (exactStatus === 'FULFILLMENT_NOT_REQUIRED' || exactStatus !== 'UNFULFILLED') {
-    return { status: 'empty', notice: null, needsReview: false };
-  }
-
-  // Suppress ONLY when newer ParcelNinja fulfilment evidence covers the whole order
-  // (at least 1 shipment, ALL shipments delivered or in courier transit, and no missing item notice)
-  const wholeOrderFulfilled =
-    params.shipments.length > 0 &&
-    params.missingItems.length === 0 &&
-    params.shipments.every((s) =>
-      ['DELIVERED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(s.shipmentStatus)
-    );
-
-  if (wholeOrderFulfilled) {
-    return {
-      status: 'empty',
-      notice: null,
-      needsReview: false,
-    };
-  }
-
-  const now = params.now || new Date();
-  const paidInfo = parsePlacedOrPaidDate(matchedBlock, params.paidDateIso);
-  const workingDaysElapsed = paidInfo ? countWorkingDaysSinceSaDay(paidInfo.saDay, now) : null;
-  const moreThanThreeWorkingDays =
-    workingDaysElapsed !== null ? workingDaysElapsed > 3 : false;
 
   return {
     status: 'available',
     notice: {
-      alertDate: newest.calendarDaySa,
-      alertTimestampIso: new Date(newest.sortMs).toISOString(),
+      alertDate,
+      alertTimestampIso,
       statusLabel: 'UNFULFILLED',
-      summary: `Order ${targetOrder} is noted to be UNFULFILLED on the ${newest.calendarDaySa} warehouse alert.`,
+      summary: `Order ${targetOrderNumber} is noted to be UNFULFILLED on the warehouse alert feed.`,
       suppressedByFulfilment: false,
-      paidDateIso: paidInfo?.paidDateIso || null,
-      paidDateLabel: paidInfo?.paidDateLabel || null,
+      paidDateIso,
+      paidDateLabel,
       workingDaysElapsed,
       moreThanThreeWorkingDays,
     },
-    needsReview: false,
   };
 }
 
+// ---------------------------------------------------------------------------
+// Legacy email-feed parsers preserved ONLY for existing test-path compatibility
+// until unattended backend read passes and cutover is approved.
+// ---------------------------------------------------------------------------
+
+function decodeBasicHtml(raw: string): string {
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&ndash;|&mdash;/gi, '-')
+    .replace(/[–—]/g, '-')
+    .replace(/\r\n/g, '\n');
+}
+
+function isAllowedSender(fromRaw: string, allowedSenders: string[]): boolean {
+  const lower = fromRaw.toLowerCase();
+  return allowedSenders.some((s) => lower.includes(s.toLowerCase()));
+}
+
+/** @deprecated Legacy email-feed test-path parser — preserved until cutover approval. */
+export function parseMissingItemNoticesFromRows(params: {
+  rows: SheetEmailRow[];
+  shipments: CustomerShipmentDTO[];
+  allowedSenders: string[];
+}): { missingItems: CustomerMissingItemNoticeDTO[]; needsReview: boolean } {
+  const shipmentRefs = new Set(
+    params.shipments.map((s) => s.shipmentReference.trim().toUpperCase()).filter(Boolean)
+  );
+  if (shipmentRefs.size === 0) return { missingItems: [], needsReview: false };
+
+  const deduped = new Map<string, CustomerMissingItemNoticeDTO>();
+  let needsReview = false;
+
+  for (const row of params.rows) {
+    if (!isAllowedSender(row.from || '', params.allowedSenders)) continue;
+    const text = decodeBasicHtml(`${row.subject || ''}\n${row.body || ''}`);
+    const lines = text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    let currentShp: string | null = null;
+    for (const line of lines) {
+      const shpMatch = line.match(/\b(SHP-[A-Z0-9-]+)\b/i);
+      if (shpMatch) {
+        currentShp = shpMatch[1].toUpperCase();
+      }
+      const targetShp = shpMatch ? shpMatch[1].toUpperCase() : currentShp;
+      if (!targetShp || !shipmentRefs.has(targetShp)) continue;
+
+      const skuMatch =
+        line.match(/\bSKU[:\s-]+([A-Z]\d{2,4}-[A-Z0-9-]+)\b/i) ||
+        line.match(/\b([A-Z]\d{2,4}-[A-Z0-9-]{4,})\b/i);
+      if (!skuMatch) {
+        if (/unable to locate|missing/i.test(line) && shpMatch) {
+          needsReview = true;
+        }
+        continue;
+      }
+
+      const sku = skuMatch[1].toUpperCase();
+      const qtyMatch = line.match(/(?:QTY|shortage\s+qty)[:\s-]*(\d+)/i);
+      const quantity = qtyMatch ? Number.parseInt(qtyMatch[1], 10) : 1;
+
+      const key = `${targetShp}::${sku}`;
+      if (deduped.has(key)) continue;
+
+      let itemTitle = sku;
+      for (const s of params.shipments) {
+        const found = s.items.find((i) => i.sku.trim().toUpperCase() === sku);
+        if (found) {
+          itemTitle = found.title;
+          break;
+        }
+      }
+
+      deduped.set(key, {
+        shipmentReference: targetShp,
+        sku,
+        shortSku: deriveShortSku(sku),
+        itemTitle,
+        quantity,
+        noticeSummary: `Missing item noted on parcel ${targetShp}: ${quantity} × ${sku}`,
+        reportedAt: row.date || null,
+      });
+    }
+  }
+
+  return {
+    missingItems: Array.from(deduped.values()),
+    needsReview,
+  };
+}
+
+/** @deprecated Legacy email-feed test-path parser — preserved until cutover approval. */
+export function parseFulfilmentDelayNoticeFromRows(params: {
+  rows: SheetEmailRow[];
+  orderNumber: string;
+  allowedSenders: string[];
+  now: Date;
+  missingItems: CustomerMissingItemNoticeDTO[];
+  shipments: CustomerShipmentDTO[];
+  paidDateIso?: string | null;
+}): {
+  status: 'available' | 'empty';
+  notice: CustomerFulfilmentDelayNoticeDTO | null;
+} {
+  const targetOrder = normalizeExactOrderNumber(params.orderNumber);
+  if (!targetOrder) return { status: 'empty', notice: null };
+
+  const todayDay = formatSaCalendarDay(params.now);
+
+  for (const row of params.rows) {
+    if (!isAllowedSender(row.from || '', params.allowedSenders)) continue;
+    const text = decodeBasicHtml(`${row.subject || ''}\n${row.body || ''}`);
+    const rowDayMs = parseSheetAlertTimestamp(row.date);
+    const rowDay = rowDayMs !== null ? formatSaCalendarDay(new Date(rowDayMs)) : null;
+    if (rowDay && rowDay !== todayDay) continue;
+
+    const orderRegex = new RegExp(`(?:^|\\s)#?${targetOrder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`, 'im');
+    if (!orderRegex.test(text)) continue;
+
+    const blockIdx = text.search(orderRegex);
+    const snippet = text.slice(Math.max(0, blockIdx), blockIdx + 240);
+    if (!/status:\s*UNFULFILLED/i.test(snippet)) continue;
+
+    if (isFulfilmentContradictingUnfulfilled(params.shipments)) {
+      continue;
+    }
+
+    let paidDate: Date | null = null;
+    if (params.paidDateIso) {
+      const ms = Date.parse(params.paidDateIso);
+      if (!Number.isNaN(ms)) paidDate = new Date(ms);
+    } else {
+      const placedMatch = snippet.match(/placed\s+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})/i);
+      if (placedMatch) {
+        const ms = Date.parse(`${placedMatch[1]} 00:00:00 +02:00`);
+        if (!Number.isNaN(ms)) paidDate = new Date(ms);
+      }
+    }
+
+    const workingDaysElapsed = paidDate ? countSaWorkingDaysBetween(paidDate, params.now) : null;
+    const moreThanThreeWorkingDays =
+      workingDaysElapsed !== null ? workingDaysElapsed > 3 : false;
+
+    return {
+      status: 'available',
+      notice: {
+        alertDate: todayDay,
+        alertTimestampIso: rowDayMs !== null ? new Date(rowDayMs).toISOString() : null,
+        statusLabel: 'UNFULFILLED',
+        summary: `Order ${targetOrder} is noted to be UNFULFILLED on today's warehouse alert.`,
+        suppressedByFulfilment: false,
+        paidDateIso: paidDate ? paidDate.toISOString() : null,
+        paidDateLabel: paidDate ? formatPaidDateLabel(paidDate) : null,
+        workingDaysElapsed,
+        moreThanThreeWorkingDays,
+      },
+    };
+  }
+
+  return { status: 'empty', notice: null };
+}
+
 /**
- * Read-only Google Sheets warehouse notice provider.
- * Uses `spreadsheets.get` (tab title lookup by gid) + `values.get` with scope `spreadsheets.readonly`.
- * Never uses a downloaded service-account key file and never sends raw sheet rows to the browser.
+ * Read-only Google Sheets warehouse notice provider using structured tabs:
+ * - 'Hold/Missing/Investigation'!A:J (Missing items / holds)
+ * - 'UNFULFILLED'!A:G (Unfulfilled order alerts)
+ *
+ * Uses dedicated Cloud Run service account metadata token server-side
+ * (jeep-triage-portal@weighty-arch-484310-b1.iam.gserviceaccount.com).
+ * Never reads or falls back to 'Raw emails' or 'Processed Messages'.
  */
 export class GoogleSheetsNoticeProvider implements WarehouseNoticeProvider {
   private readonly config: StoreIntegrationConfig;
-  private cachedTabTitle: { title: string; expiresAtMs: number } | null = null;
-  private syncedRowsCache: {
-    rows: SheetEmailRow[];
-    tabTitle: string;
-    headersVerified: boolean;
-    syncedAtIso: string;
-    expiresAtMs: number;
-  } | null = null;
+  /** Preserved strictly for the existing /api/warehouse-sheets/sync test path until cutover approval. */
+  private legacySyncedRows: SheetEmailRow[] | null = null;
 
   constructor(config: StoreIntegrationConfig) {
     this.config = config;
   }
 
-  private hasValidSyncedRows(): boolean {
-    return Boolean(this.syncedRowsCache && this.syncedRowsCache.expiresAtMs > Date.now());
+  public clearSyncedCache(): void {
+    this.legacySyncedRows = null;
   }
 
-  public clearSyncedCache(): void {
-    this.syncedRowsCache = null;
+  /**
+   * Preserved strictly for the existing /api/warehouse-sheets/sync test path until cutover approval.
+   * Explicitly blocks reading 'Raw emails' or 'Processed Messages'.
+   */
+  public async syncWithOAuthToken(oauthAccessToken: string): Promise<SheetSyncResult | SheetSyncError> {
+    if (!this.config.warehouseSheetId) {
+      return { ok: false, status: 500, error: 'Warehouse sheet ID is not configured.' };
+    }
+    try {
+      const sheetId = encodeURIComponent(this.config.warehouseSheetId);
+      const metaRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties`,
+        {
+          headers: { Authorization: `Bearer ${oauthAccessToken}` },
+          signal: AbortSignal.timeout(8_000),
+        }
+      );
+      if (!metaRes.ok) {
+        return {
+          ok: false,
+          status: metaRes.status,
+          error: `Sheets metadata lookup returned HTTP ${metaRes.status}.`,
+        };
+      }
+      const metaJson = (await metaRes.json()) as {
+        sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+      };
+      const sheetMatch = (metaJson.sheets || []).find(
+        (s) => s.properties?.sheetId === this.config.warehouseSheetGid
+      );
+      const tabTitle = sheetMatch?.properties?.title?.trim();
+      if (!tabTitle) {
+        return { ok: false, status: 404, error: 'Configured sheet tab GID not found.' };
+      }
+      if (/^(raw emails|processed messages)$/i.test(tabTitle)) {
+        return {
+          ok: false,
+          status: 422,
+          error: `Tab '${tabTitle}' is disallowed.`,
+        };
+      }
+
+      const range = encodeURIComponent(`'${tabTitle}'!A1:F`);
+      const valuesRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`,
+        {
+          headers: { Authorization: `Bearer ${oauthAccessToken}` },
+          signal: AbortSignal.timeout(8_000),
+        }
+      );
+      if (!valuesRes.ok) {
+        return {
+          ok: false,
+          status: valuesRes.status,
+          error: `Sheets values lookup returned HTTP ${valuesRes.status}.`,
+        };
+      }
+
+      const valuesJson = (await valuesRes.json()) as { values?: string[][] };
+      const rows = valuesJson.values || [];
+      const headers = (rows[0] || []).map((h) => String(h || '').trim().toLowerCase());
+      const expected = ['id', 'from', 'to', 'date', 'subject', 'body'];
+      const headersVerified =
+        headers.length >= 6 && expected.every((exp, idx) => headers[idx] === exp);
+
+      if (!headersVerified) {
+        return {
+          ok: false,
+          status: 422,
+          error: 'Sheet A1:F1 headers do not match expected schema.',
+        };
+      }
+
+      this.legacySyncedRows = rows.slice(1).map((r) => ({
+        id: String(r[0] || ''),
+        from: String(r[1] || ''),
+        to: String(r[2] || ''),
+        date: String(r[3] || ''),
+        subject: String(r[4] || ''),
+        body: String(r[5] || ''),
+      }));
+
+      return {
+        ok: true,
+        tabTitle,
+        headersVerified: true,
+        rowCount: this.legacySyncedRows.length,
+        syncedAtIso: new Date().toISOString(),
+      };
+    } catch {
+      return { ok: false, status: 502, error: 'Failed to connect to Google Sheets API.' };
+    }
   }
 
   private async getReadOnlyAccessToken(): Promise<string | null> {
@@ -662,169 +676,95 @@ export class GoogleSheetsNoticeProvider implements WarehouseNoticeProvider {
   }
 
   public async isAccessLikelyConfigured(): Promise<boolean> {
+    if (this.legacySyncedRows !== null) return true;
     if (!this.config.warehouseSheetId) return false;
-    if (this.hasValidSyncedRows()) return true;
     const token = await this.getReadOnlyAccessToken();
     if (!token) return false;
     try {
-      const title = await this.resolveTabTitle(token);
-      return Boolean(title);
+      const sheetId = encodeURIComponent(this.config.warehouseSheetId);
+      const res = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=spreadsheetId`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5_000),
+        }
+      );
+      return res.ok;
     } catch {
       return false;
     }
   }
 
-  private async resolveTabTitle(accessToken: string): Promise<string> {
-    if (this.cachedTabTitle && this.cachedTabTitle.expiresAtMs > Date.now()) {
-      return this.cachedTabTitle.title;
-    }
-
+  private async fetchTabValues(accessToken: string, range: string): Promise<unknown[][]> {
     const sheetId = encodeURIComponent(this.config.warehouseSheetId);
+    const encodedRange = encodeURIComponent(range);
     const res = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets(properties(sheetId,title))`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodedRange}`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
         signal: AbortSignal.timeout(8_000),
       }
     );
     if (!res.ok) {
-      const err = new Error(`Sheets metadata lookup returned HTTP ${res.status}.`) as Error & {
+      const err = new Error(
+        `Sheets values.get for range ${range} returned HTTP ${res.status}.`
+      ) as Error & {
         httpStatus?: number;
       };
       err.httpStatus = res.status;
       throw err;
     }
-
-    const body = (await res.json()) as {
-      sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
-    };
-    const match = (body.sheets || []).find(
-      (s) => Number(s.properties?.sheetId) === this.config.warehouseSheetGid
-    );
-    const title = match?.properties?.title?.trim();
-    if (!title) {
-      throw new Error(`Spreadsheet tab gid ${this.config.warehouseSheetGid} not found.`);
-    }
-    this.cachedTabTitle = { title, expiresAtMs: Date.now() + 10 * 60_000 };
-    return title;
-  }
-
-  private async fetchSheetRowsWithMeta(accessToken: string): Promise<{
-    tabTitle: string;
-    headersVerified: boolean;
-    rows: SheetEmailRow[];
-  }> {
-    const tabTitle = await this.resolveTabTitle(accessToken);
-    const sheetId = encodeURIComponent(this.config.warehouseSheetId);
-    const escapedTab = tabTitle.replace(/'/g, "''");
-    const range = encodeURIComponent(`'${escapedTab}'!A1:F`);
-    const res = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        signal: AbortSignal.timeout(10_000),
-      }
-    );
-    if (!res.ok) {
-      const err = new Error(`Sheets values.get returned HTTP ${res.status}.`) as Error & {
-        httpStatus?: number;
-      };
-      err.httpStatus = res.status;
-      throw err;
-    }
-
-    const data = (await res.json()) as { values?: string[][] };
-    const values = data.values || [];
-    if (values.length === 0) {
-      return { tabTitle, headersVerified: false, rows: [] };
-    }
-
-    const expectedHeaders = ['id', 'from', 'to', 'date', 'subject', 'body'];
-    const header = values[0].map((h) => String(h || '').trim().toLowerCase());
-    const headersVerified =
-      header.length >= expectedHeaders.length &&
-      expectedHeaders.every((name, i) => header[i] === name);
-
-    if (values.length < 2) {
-      return { tabTitle, headersVerified, rows: [] };
-    }
-
-    const idx = (name: string, fallback: number) => {
-      const i = header.indexOf(name);
-      return i >= 0 ? i : fallback;
-    };
-    const idIdx = idx('id', 0);
-    const fromIdx = idx('from', 1);
-    const toIdx = idx('to', 2);
-    const dateIdx = idx('date', 3);
-    const subjIdx = idx('subject', 4);
-    const bodyIdx = idx('body', 5);
-
-    const rows = values.slice(1).map((row) => ({
-      id: String(row[idIdx] || ''),
-      from: String(row[fromIdx] || ''),
-      to: String(row[toIdx] || ''),
-      date: String(row[dateIdx] || ''),
-      subject: String(row[subjIdx] || ''),
-      body: String(row[bodyIdx] || ''),
-    }));
-
-    return { tabTitle, headersVerified, rows };
-  }
-
-  public async syncWithOAuthToken(
-    oauthAccessToken: string
-  ): Promise<SheetSyncResult | SheetSyncError> {
-    if (!this.config.warehouseSheetId) {
-      return { ok: false, status: 500, error: 'Warehouse sheet ID is not configured.' };
-    }
-    const token = oauthAccessToken.trim();
-    if (!token) {
-      return { ok: false, status: 401, error: 'Missing Google OAuth access token.' };
-    }
-    try {
-      const { tabTitle, headersVerified, rows } = await this.fetchSheetRowsWithMeta(token);
-      if (!headersVerified) {
-        return {
-          ok: false,
-          status: 422,
-          error: 'Spreadsheet tab A1:F1 does not match expected columns (ID, From, To, Date, Subject, Body).',
-        };
-      }
-      const syncedAtIso = new Date().toISOString();
-      this.syncedRowsCache = {
-        rows,
-        tabTitle,
-        headersVerified,
-        syncedAtIso,
-        expiresAtMs: Date.now() + 30 * 60_000,
-      };
-      return {
-        ok: true,
-        tabTitle,
-        headersVerified,
-        rowCount: rows.length,
-        syncedAtIso,
-      };
-    } catch (err) {
-      const httpStatus = (err as { httpStatus?: number }).httpStatus;
-      return {
-        ok: false,
-        status: httpStatus === 401 || httpStatus === 403 || httpStatus === 404 ? httpStatus : 502,
-        error:
-          httpStatus === 401 || httpStatus === 403
-            ? 'Google account lacks permission or Sheets access returned unauthorized.'
-            : 'Could not read Google Sheet right now.',
-      };
-    }
+    const data = (await res.json()) as { values?: unknown[][] };
+    return Array.isArray(data.values) ? data.values : [];
   }
 
   public async getNoticesForVerifiedOrder(params: {
     orderNumber: string;
     shipments: CustomerShipmentDTO[];
     paidDateIso?: string | null;
+    orderFulfillmentStatus?: FulfillmentStatus | null;
     now?: Date;
   }): Promise<CustomerWarehouseNoticesSectionDTO> {
+    const now = params.now || new Date();
+
+    // Legacy test-path cache used only when explicitly populated via POST /api/warehouse-sheets/sync
+    if (this.legacySyncedRows !== null) {
+      const parsedMissing = parseMissingItemNoticesFromRows({
+        rows: this.legacySyncedRows,
+        shipments: params.shipments,
+        allowedSenders: this.config.warehouseAllowedSenders,
+      });
+      const parsedDelay = parseFulfilmentDelayNoticeFromRows({
+        rows: this.legacySyncedRows,
+        orderNumber: params.orderNumber,
+        allowedSenders: this.config.warehouseAllowedSenders,
+        now,
+        missingItems: parsedMissing.missingItems,
+        shipments: params.shipments,
+        paidDateIso: params.paidDateIso,
+      });
+      const hasAny = parsedMissing.missingItems.length > 0 || parsedDelay.notice !== null;
+      return {
+        meta: {
+          sourceName: 'Warehouse Notices',
+          status: hasAny ? 'available' : 'empty',
+          lastUpdatedAt: new Date().toISOString(),
+          servedFromCache: false,
+          statusMessage: hasAny
+            ? 'Verified warehouse notice(s) found.'
+            : 'No missing-item or fulfilment delay notice found for this order.',
+          demoMode: false,
+        },
+        missingItems: parsedMissing.missingItems,
+        fulfilmentDelay: parsedDelay.notice,
+        needsReview: parsedMissing.needsReview,
+        missingItemsCheckStatus: parsedMissing.missingItems.length > 0 ? 'available' : 'empty',
+        missingItemsCheckMessage: null,
+        fulfilmentDelayCheckStatus: parsedDelay.notice ? 'available' : 'empty',
+        fulfilmentDelayCheckMessage: null,
+      };
+    }
+
     if (!this.config.warehouseSheetId) {
       return {
         meta: {
@@ -832,118 +772,127 @@ export class GoogleSheetsNoticeProvider implements WarehouseNoticeProvider {
           status: 'unavailable',
           lastUpdatedAt: null,
           servedFromCache: false,
-          statusMessage: 'Warehouse notice sheet is not configured.',
+          statusMessage: UNAVAILABLE_NOTICE_MESSAGE,
           demoMode: false,
         },
         missingItems: [],
         fulfilmentDelay: null,
         needsReview: false,
+        missingItemsCheckStatus: 'unavailable',
+        missingItemsCheckMessage: UNAVAILABLE_NOTICE_MESSAGE,
+        fulfilmentDelayCheckStatus: 'unavailable',
+        fulfilmentDelayCheckMessage: UNAVAILABLE_NOTICE_MESSAGE,
       };
     }
 
-    let rows: SheetEmailRow[] | null = null;
-    let servedFromSyncedCache = false;
-
-    const accessToken = await this.getReadOnlyAccessToken();
-    if (accessToken) {
-      try {
-        const fetched = await this.fetchSheetRowsWithMeta(accessToken);
-        rows = fetched.rows;
-      } catch {
-        // Fall through to authorized OAuth sync cache if available
-      }
-    }
-
-    if (rows === null && this.hasValidSyncedRows() && this.syncedRowsCache) {
-      rows = this.syncedRowsCache.rows;
-      servedFromSyncedCache = true;
-    }
-
-    if (rows === null) {
+    const token = await this.getReadOnlyAccessToken();
+    if (!token) {
       return {
         meta: {
           sourceName: 'Warehouse Notices',
           status: 'unavailable',
           lastUpdatedAt: null,
           servedFromCache: false,
-          statusMessage: 'Warehouse notice sheet lookup is temporarily unavailable.',
+          statusMessage: UNAVAILABLE_NOTICE_MESSAGE,
           demoMode: false,
         },
         missingItems: [],
         fulfilmentDelay: null,
         needsReview: false,
+        missingItemsCheckStatus: 'unavailable',
+        missingItemsCheckMessage: UNAVAILABLE_NOTICE_MESSAGE,
+        fulfilmentDelayCheckStatus: 'unavailable',
+        fulfilmentDelayCheckMessage: UNAVAILABLE_NOTICE_MESSAGE,
       };
     }
 
-    try {
-      // Step 1: Search Column F for SHP- shipment missing-item SKU notices
-      const missingParsed = parseMissingItemNoticesFromRows({
-        rows,
-        shipments: params.shipments,
-        allowedSenders: this.config.warehouseAllowedSenders,
-      });
+    let missingItems: CustomerMissingItemNoticeDTO[] = [];
+    let missingCheckStatus: 'available' | 'empty' | 'unavailable' = 'empty';
+    let missingCheckMessage: string | null = null;
 
-      // Step 2: Search Column F for order number inside UNFULFILLED alert emails
-      const delayParsed = parseFulfilmentDelayNoticeFromRows({
-        rows,
+    let fulfilmentDelay: CustomerFulfilmentDelayNoticeDTO | null = null;
+    let delayCheckStatus: 'available' | 'empty' | 'unavailable' = 'empty';
+    let delayCheckMessage: string | null = null;
+
+    // 1. Read ONLY 'Hold/Missing/Investigation'!A:J
+    try {
+      const missingValues = await this.fetchTabValues(token, "'Hold/Missing/Investigation'!A:J");
+      missingItems = evaluateMissingItemsFromTabValues({
+        values: missingValues,
+        shipments: params.shipments,
+      });
+      missingCheckStatus = missingItems.length > 0 ? 'available' : 'empty';
+    } catch {
+      missingCheckStatus = 'unavailable';
+      missingCheckMessage = UNAVAILABLE_NOTICE_MESSAGE;
+    }
+
+    // 2. Read ONLY 'UNFULFILLED'!A:G
+    try {
+      const unfulfilledValues = await this.fetchTabValues(token, "'UNFULFILLED'!A:G");
+      const delayResult = evaluateUnfulfilledFromTabValues({
+        values: unfulfilledValues,
         orderNumber: params.orderNumber,
         shipments: params.shipments,
-        missingItems: missingParsed.missingItems,
-        allowedSenders: this.config.warehouseAllowedSenders,
         paidDateIso: params.paidDateIso,
-        now: params.now,
+        orderFulfillmentStatus: params.orderFulfillmentStatus,
+        now,
       });
-
-      const needsReview = missingParsed.needsReview || delayParsed.needsReview;
-      const hasAnyNotice =
-        missingParsed.missingItems.length > 0 || delayParsed.notice !== null;
-
-      if (delayParsed.status === 'unavailable' && !hasAnyNotice) {
-        return {
-          meta: {
-            sourceName: 'Warehouse Notices',
-            status: 'unavailable',
-            lastUpdatedAt: null,
-            servedFromCache: servedFromSyncedCache,
-            statusMessage:
-              'Warehouse fulfilment alert data could not be safely verified right now.',
-            demoMode: false,
-          },
-          missingItems: missingParsed.missingItems,
-          fulfilmentDelay: null,
-          needsReview: true,
-        };
+      delayCheckStatus = delayResult.status;
+      fulfilmentDelay = delayResult.notice;
+      if (delayCheckStatus === 'unavailable') {
+        delayCheckMessage = UNAVAILABLE_NOTICE_MESSAGE;
       }
-
-      return {
-        meta: {
-          sourceName: 'Warehouse Notices',
-          status: hasAnyNotice ? 'available' : 'empty',
-          lastUpdatedAt: new Date().toISOString(),
-          servedFromCache: servedFromSyncedCache,
-          statusMessage: hasAnyNotice
-            ? 'Verified warehouse notice(s) found.'
-            : 'No missing-item or fulfilment delay notice found for this order.',
-          demoMode: false,
-        },
-        missingItems: missingParsed.missingItems,
-        fulfilmentDelay: delayParsed.notice,
-        needsReview,
-      };
     } catch {
+      delayCheckStatus = 'unavailable';
+      delayCheckMessage = UNAVAILABLE_NOTICE_MESSAGE;
+    }
+
+    const anyFailed =
+      missingCheckStatus === 'unavailable' || delayCheckStatus === 'unavailable';
+
+    if (anyFailed) {
       return {
         meta: {
           sourceName: 'Warehouse Notices',
           status: 'unavailable',
-          lastUpdatedAt: null,
+          lastUpdatedAt:
+            missingCheckStatus !== 'unavailable' || delayCheckStatus !== 'unavailable'
+              ? new Date().toISOString()
+              : null,
           servedFromCache: false,
-          statusMessage: 'Warehouse notice sheet lookup is temporarily unavailable.',
+          statusMessage: UNAVAILABLE_NOTICE_MESSAGE,
           demoMode: false,
         },
-        missingItems: [],
-        fulfilmentDelay: null,
+        missingItems,
+        fulfilmentDelay,
         needsReview: false,
+        missingItemsCheckStatus: missingCheckStatus,
+        missingItemsCheckMessage: missingCheckMessage,
+        fulfilmentDelayCheckStatus: delayCheckStatus,
+        fulfilmentDelayCheckMessage: delayCheckMessage,
       };
     }
+
+    const hasAnyNotice = missingItems.length > 0 || fulfilmentDelay !== null;
+    return {
+      meta: {
+        sourceName: 'Warehouse Notices',
+        status: hasAnyNotice ? 'available' : 'empty',
+        lastUpdatedAt: new Date().toISOString(),
+        servedFromCache: false,
+        statusMessage: hasAnyNotice
+          ? 'Verified warehouse notice(s) found.'
+          : 'No missing-item or fulfilment delay notice found for this order.',
+        demoMode: false,
+      },
+      missingItems,
+      fulfilmentDelay,
+      needsReview: false,
+      missingItemsCheckStatus: missingCheckStatus,
+      missingItemsCheckMessage: null,
+      fulfilmentDelayCheckStatus: delayCheckStatus,
+      fulfilmentDelayCheckMessage: null,
+    };
   }
 }

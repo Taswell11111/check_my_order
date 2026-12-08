@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Calendar,
   Check,
   ChevronRight,
   Clock,
@@ -24,7 +25,10 @@ import type {
   FulfillmentStatus,
   MissingItemCheckResultDTO,
 } from '../types/portal.ts';
-import { buildFollowUpTicketMailtoHref } from '../utils/supportMailto.ts';
+import {
+  buildFollowUpTicketMailtoHref,
+  buildReplyDirectlyMailtoHref,
+} from '../utils/supportMailto.ts';
 
 interface CustomerOrderViewProps {
   order: CustomerCombinedOrderDTO;
@@ -47,13 +51,19 @@ const QUERY_OPTIONS: Array<{
   label: string;
   screenTitle: string;
 }> = [
-  { id: 'track_delivery', label: 'Track my Order', screenTitle: 'Track my Order' },
-  { id: 'check_return', label: 'Check my return', screenTitle: 'Your return' },
-  { id: 'check_refund', label: 'Check my refund', screenTitle: 'Your refund' },
-  { id: 'missing_item', label: 'My item is missing', screenTitle: 'Missing item' },
-  { id: 'damaged_item', label: 'My item is damaged', screenTitle: 'Damaged item' },
-  { id: 'wrong_item', label: 'I received the wrong item', screenTitle: 'Wrong item' },
-  { id: 'cannot_submit_return', label: 'Cannot submit return', screenTitle: 'Cannot submit return' },
+  { id: 'track_delivery', label: 'Order Tracking', screenTitle: 'Order Tracking' },
+  { id: 'check_return', label: 'Return Updates', screenTitle: 'Return Updates' },
+  { id: 'missing_item', label: 'Report missing item', screenTitle: 'Report missing item' },
+  {
+    id: 'damaged_item',
+    label: 'Report damaged/incorrect item',
+    screenTitle: 'Report damaged/incorrect item',
+  },
+  {
+    id: 'cannot_submit_return',
+    label: 'I cannot submit a return request',
+    screenTitle: 'I cannot submit a return request',
+  },
 ];
 
 const FINANCIAL_LABELS: Record<FinancialStatus, string> = {
@@ -126,6 +136,18 @@ function formatOrderDateSast(iso: string | null): string {
   const month = parts.find((p) => p.type === 'month')?.value;
   const year = parts.find((p) => p.type === 'year')?.value;
   return day && month && year ? `${day} ${month} ${year}` : trimmed;
+}
+
+function formatShopifyOrderDateSast(iso: string | null): string {
+  if (!iso) return 'Order date unavailable';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Africa/Johannesburg',
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(d);
 }
 
 function formatDisplaySku(sku: string, shortSku?: string): string {
@@ -229,10 +251,12 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [feedbackNotes, setFeedbackNotes] = useState('');
   const [copiedFeedback, setCopiedFeedback] = useState(false);
+  const [failedShopifyImages, setFailedShopifyImages] = useState<Record<number, boolean>>({});
 
   const shipments = order.parcelNinja.shipments;
   const returnsList = order.returnGo.returns;
   const orderSummaryData = order.orderSummary.data;
+  const shopifyOrder = order.shopifyOrder;
   const warehouseNotices = order.warehouseNotices;
   const missingItemNotices = warehouseNotices.missingItems;
   const fulfilmentDelay = warehouseNotices.fulfilmentDelay;
@@ -245,6 +269,17 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
   );
 
   const selectableOrderItems = useMemo(() => {
+    if (shopifyOrder?.data && shopifyOrder.data.products.length > 0) {
+      return shopifyOrder.data.products.map((item, idx) => ({
+        key: `${item.sku || item.title}-${idx}`,
+        title: item.title,
+        variantTitle: item.variantTitle || '',
+        sku: item.sku || item.title,
+        shortSku: item.sku || undefined,
+        quantity: item.quantity,
+        lineTotal: null as number | null,
+      }));
+    }
     if (orderSummaryData && orderSummaryData.lineItems.length > 0) {
       return orderSummaryData.lineItems.map((item) => ({
         key: item.id,
@@ -283,7 +318,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
       }
     }
     return fromShipments;
-  }, [orderSummaryData, shipments]);
+  }, [shopifyOrder, orderSummaryData, shipments]);
 
   const itemSummaryText = useMemo(() => {
     if (selectableOrderItems.length > 0) {
@@ -339,6 +374,8 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
     nextText: string;
     needsCloserLook: boolean;
     closerLookReason: string | null;
+    primaryRma?: CustomerReturnDTO;
+    trackingUrl?: string;
   } {
     const deliveryUnavailable = order.parcelNinja.meta.status === 'unavailable';
     const returnsUnavailable = order.returnGo.meta.status === 'unavailable';
@@ -351,12 +388,15 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             : 'No shipment reference found';
 
         if (missingCheckResult.confirmedMissing) {
-          const qtyText = missingCheckResult.matchedQuantity ?? 1;
+          const qtyPrefix =
+            missingCheckResult.matchedQuantity !== null
+              ? `${missingCheckResult.matchedQuantity} × `
+              : '';
           const displaySku = formatDisplaySku(missingCheckResult.selectedSku);
           return {
             tone: 'warn',
             headline: 'Missing item notice confirmed',
-            latestUpdate: `${qtyText} × ${missingCheckResult.selectedItemTitle} (${displaySku}) · ${shpLabel}`,
+            latestUpdate: `${qtyPrefix}${missingCheckResult.selectedItemTitle} (${displaySku}) · ${shpLabel}`,
             lastUpdated: missingCheckResult.checkedAtIso,
             steps: null,
             currentStep: 0,
@@ -364,7 +404,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             nextText:
               'This item has a confirmed warehouse shortage notice linked to your shipment. Our support team can assist with next steps via your support email.',
             needsCloserLook: true,
-            closerLookReason: `Confirmed missing item: ${qtyText} × ${displaySku} on ${shpLabel}.`,
+            closerLookReason: `Confirmed missing item: ${qtyPrefix}${displaySku} on ${shpLabel}.`,
           };
         }
 
@@ -372,16 +412,18 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
           const displaySku = formatDisplaySku(missingCheckResult.selectedSku);
           return {
             tone: 'warn',
-            headline: 'Missing-item check requires support review',
+            headline: missingCheckResult.sourceUnavailable
+              ? "We couldn't check warehouse notices right now."
+              : 'Missing-item check requires support review',
             latestUpdate: missingCheckResult.sourceUnavailable
-              ? 'Warehouse notice lookup is temporarily unavailable.'
+              ? "We couldn't check warehouse notices right now."
               : `Notice data for ${displaySku} requires review (${shpLabel}).`,
             lastUpdated: missingCheckResult.checkedAtIso,
             steps: null,
             currentStep: 0,
             issueStep: true,
             nextText:
-              'We could not confirm a clear missing-item notice automatically right now. Reply to your support email so our team can review your parcel.',
+              'Reply to your support email so our team can review your parcel.',
             needsCloserLook: true,
             closerLookReason: `Missing item review requested for ${missingCheckResult.selectedItemTitle} (${displaySku}); shipment(s): ${shpLabel}.`,
           };
@@ -405,10 +447,11 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
 
       if (missingItemNotices.length > 0) {
         const firstNotice = missingItemNotices[0];
+        const firstQtyPrefix = firstNotice.quantity !== null ? `${firstNotice.quantity} × ` : '';
         return {
           tone: 'warn',
           headline: 'Missing item notice on file',
-          latestUpdate: `${firstNotice.quantity} × ${formatDisplaySku(firstNotice.sku, firstNotice.shortSku)} · ${firstNotice.shipmentReference}`,
+          latestUpdate: `${firstQtyPrefix}${formatDisplaySku(firstNotice.sku, firstNotice.shortSku)} · ${firstNotice.shipmentReference}`,
           lastUpdated: firstNotice.reportedAt || order.parcelNinja.meta.lastUpdatedAt,
           steps: null,
           currentStep: 0,
@@ -420,16 +463,20 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
         };
       }
 
+      const missingTabUnavailable =
+        warehouseNotices.missingItemsCheckStatus === 'unavailable' ||
+        (!warehouseNotices.missingItemsCheckStatus && warehouseUnavailable);
+
       return {
-        tone: warehouseUnavailable ? 'warn' : 'info',
+        tone: missingTabUnavailable ? 'warn' : 'info',
         headline: 'Check a missing item',
         latestUpdate: `Select the missing item from order ${order.orderNumber} below`,
         lastUpdated: order.parcelNinja.meta.lastUpdatedAt,
         steps: null,
         currentStep: 0,
         issueStep: false,
-        nextText: warehouseUnavailable
-          ? 'Warehouse notice records are temporarily unavailable right now. You can still select an item or reply to your support email.'
+        nextText: missingTabUnavailable
+          ? "We couldn't check warehouse notices right now. You can still select an item or reply to your support email."
           : 'Select the item that did not arrive in your parcel to check against verified shipment notices.',
         needsCloserLook: false,
         closerLookReason: null,
@@ -439,33 +486,16 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
     if (intent === 'damaged_item') {
       return {
         tone: 'danger',
-        headline: 'Select the damaged item',
+        headline: 'Select the damaged or incorrect item',
         latestUpdate: `Order ${order.orderNumber} (${itemSummaryText})`,
         lastUpdated: order.parcelNinja.meta.lastUpdatedAt,
         steps: null,
         currentStep: 0,
         issueStep: true,
         nextText:
-          'Select the item that arrived damaged below to view return instructions for our online returns portal.',
+          'Select the item that arrived damaged or incorrect below to view return instructions for our online returns portal.',
         needsCloserLook: false,
         closerLookReason: null,
-      };
-    }
-
-    if (intent === 'wrong_item') {
-      return {
-        tone: 'danger',
-        headline: 'Report an incorrect item',
-        latestUpdate: `Order ${order.orderNumber} (${itemSummaryText})`,
-        lastUpdated: order.parcelNinja.meta.lastUpdatedAt,
-        steps: null,
-        currentStep: 0,
-        issueStep: true,
-        nextText:
-          'We are sorry you received the wrong item. Share what arrived in your parcel below and reply to your support email so our team can assist.',
-        needsCloserLook: true,
-        closerLookReason:
-          'Let us know what arrived in your parcel so our team can verify dispatch records.',
       };
     }
 
@@ -489,17 +519,17 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
     }
 
     if (intent === 'check_return') {
-      if (returnsUnavailable) {
+      if (returnsUnavailable && !orderSummaryData) {
         return {
           tone: 'warn',
-          headline: 'Return status cannot be retrieved right now',
+          headline: 'Return and refund status cannot be retrieved right now',
           latestUpdate: 'Return updates are temporarily unavailable',
           lastUpdated: order.returnGo.meta.lastUpdatedAt,
           steps: null,
           currentStep: 0,
           issueStep: false,
           nextText:
-            'Because return status could not be loaded right now, we cannot confirm your return automatically. Please try again shortly or reply to your support email.',
+            'Because return status could not be loaded right now, we cannot confirm your return or refund automatically. Please try again shortly or reply to your support email.',
           needsCloserLook: true,
           closerLookReason:
             'Return status could not be loaded right now. Include your return reference when replying to your support email.',
@@ -516,82 +546,48 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
           currentStep: 0,
           issueStep: false,
           nextText:
-            'If you still need to return an item, reply directly to your Jeep Apparel support email for help.',
+            'Refund records are not confirmed automatically without an active return record. If you still need to return an item or follow up on a refund, reply directly to your Jeep Apparel support email.',
           needsCloserLook: false,
           closerLookReason: null,
         };
       }
 
       const primaryRma = returnsList[0];
-      return {
-        tone: 'ok',
-        headline: `Return stage: ${primaryRma.returnStatus}`,
-        latestUpdate: `${primaryRma.rmaNumber} · ${primaryRma.resolutionType}`,
-        lastUpdated: primaryRma.lastUpdatedAt,
-        steps: ['Requested', 'Collection', 'Received', 'Completed'],
-        currentStep: deriveReturnStep(primaryRma, orderSummaryData?.paymentStatus),
-        issueStep: false,
-        nextText: primaryRma.refundNote,
-        needsCloserLook: false,
-        closerLookReason: null,
-      };
-    }
-
-    if (intent === 'check_refund') {
-      if (!orderSummaryData && returnsUnavailable) {
-        return {
-          tone: 'warn',
-          headline: 'Refund and return check unavailable right now',
-          latestUpdate: 'Return records could not be retrieved',
-          lastUpdated: null,
-          steps: null,
-          currentStep: 0,
-          issueStep: false,
-          nextText:
-            'We cannot confirm your return or refund status automatically right now. Reply to your support email so our team can verify your payment record.',
-          needsCloserLook: true,
-          closerLookReason: 'Return records could not be loaded right now.',
-        };
-      }
-
-      const paymentText = orderSummaryData
-        ? FINANCIAL_LABELS[orderSummaryData.paymentStatus]
-        : 'Not available in parcel view';
       const isRefunded =
         orderSummaryData?.paymentStatus === 'REFUNDED' ||
         orderSummaryData?.paymentStatus === 'PARTIALLY_REFUNDED';
-      const primaryRma = returnsList[0];
       const receivedNotRefunded = Boolean(
-        primaryRma && /received|validated|approved/i.test(primaryRma.returnStatus) && !isRefunded
+        /received|validated|approved/i.test(primaryRma.returnStatus) &&
+          orderSummaryData &&
+          !isRefunded
       );
 
+      const trackingRef = primaryRma.trackingNumber?.trim() || null;
+      const trackingUrl = trackingRef
+        ? `https://portal.thecourierguy.co.za/track?ref=${encodeURIComponent(trackingRef)}`
+        : undefined;
+
       return {
-        tone: isRefunded ? 'ok' : receivedNotRefunded ? 'warn' : 'info',
-        headline: primaryRma
-          ? `RMA ${primaryRma.rmaNumber}: ${primaryRma.returnStatus}`
-          : orderSummaryData
-            ? `Payment status: ${paymentText}`
-            : 'Check refund status',
-        latestUpdate: primaryRma
-          ? `${primaryRma.rmaNumber} · ${primaryRma.returnStatus}`
-          : orderSummaryData
-            ? `Order payment is ${paymentText.toLowerCase()}`
-            : 'No RMA logged on ReturnGO',
-        lastUpdated: orderSummaryData
-          ? order.orderSummary.meta.lastUpdatedAt
-          : order.returnGo.meta.lastUpdatedAt,
-        steps: primaryRma ? ['Requested', 'Collection', 'Received', 'Completed'] : null,
-        currentStep: primaryRma ? deriveReturnStep(primaryRma, orderSummaryData?.paymentStatus) : 0,
+        tone: isRefunded ? 'ok' : receivedNotRefunded ? 'warn' : 'ok',
+        headline: `Return stage: ${primaryRma.returnStatus}`,
+        latestUpdate: primaryRma.rmaNumber,
+        lastUpdated: primaryRma.lastUpdatedAt,
+        steps: ['Requested', 'Collection', 'Received', 'Completed'],
+        currentStep: deriveReturnStep(primaryRma, orderSummaryData?.paymentStatus),
         issueStep: receivedNotRefunded,
         nextText: isRefunded
           ? 'Your order payment record confirms a refund was processed. Bank reflection times typically take 3–5 business days.'
-          : primaryRma
-            ? 'An approved or received return does not confirm a paid refund or dispatched exchange. Reply to your support email if you need a payment update.'
-            : 'Refund records are not confirmed automatically from shipment data alone. Reply to your support email if you are waiting on a refund.',
-        needsCloserLook: receivedNotRefunded || !orderSummaryData,
-        closerLookReason: primaryRma
+          : receivedNotRefunded
+            ? trackingRef
+              ? `The courier will be in contact to collect the item(s) for return. Your return tracking reference is: ${trackingRef}.`
+              : 'The courier will be in contact to collect the item(s) for return.'
+            : `${primaryRma.refundNote} Once a refund is processed, bank reflection typically takes 3–5 business days.`,
+        needsCloserLook: receivedNotRefunded,
+        closerLookReason: receivedNotRefunded
           ? `RMA ${primaryRma.rmaNumber} is at stage "${primaryRma.returnStatus}".`
           : null,
+        primaryRma,
+        trackingUrl,
       };
     }
 
@@ -716,7 +712,9 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
         ? 'Warehouse status: EXCEPTION (channel ID not found in ParcelNinja)'
         : null,
       missingItemNotices.length > 0
-        ? `Missing item notice(s): ${missingItemNotices.map((m) => `${m.quantity} x ${m.sku} (${m.shipmentReference})`).join('; ')}`
+        ? `Missing item notice(s): ${missingItemNotices
+            .map((m) => `${m.quantity !== null ? `${m.quantity} x ` : ''}${m.sku} (${m.shipmentReference})`)
+            .join('; ')}`
         : null,
       shipments.length > 0
         ? `Parcel(s): ${shipments.map((s) => `${s.shipmentReference} (${s.warehouseStage})`).join('; ')}`
@@ -739,7 +737,9 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
       activeOption ? `Topic: ${activeOption.label}` : null,
       reason ? `Issue details: ${reason}` : null,
       missingItemNotices.length > 0
-        ? `Missing item notice(s): ${missingItemNotices.map((m) => `${m.quantity} x ${m.sku} (${m.shipmentReference})`).join('; ')}`
+        ? `Missing item notice(s): ${missingItemNotices
+            .map((m) => `${m.quantity !== null ? `${m.quantity} x ` : ''}${m.sku} (${m.shipmentReference})`)
+            .join('; ')}`
         : null,
       customerNotes.trim() ? `Customer notes: ${customerNotes.trim()}` : null,
     ]
@@ -849,8 +849,19 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
   function renderMissingAndDelayCards() {
     const hasConfirmedMissing = missingItemNotices.length > 0;
     const hasConfirmedDelay = Boolean(fulfilmentDelay && !fulfilmentDelay.suppressedByFulfilment);
+    const missingCheckUnavailable =
+      warehouseNotices.missingItemsCheckStatus === 'unavailable' ||
+      (!warehouseNotices.missingItemsCheckStatus && warehouseUnavailable);
+    const delayCheckUnavailableOrStale =
+      warehouseNotices.fulfilmentDelayCheckStatus === 'unavailable' ||
+      warehouseNotices.fulfilmentDelayCheckStatus === 'stale';
 
-    if (!hasConfirmedMissing && !hasConfirmedDelay) {
+    if (
+      !hasConfirmedMissing &&
+      !hasConfirmedDelay &&
+      !missingCheckUnavailable &&
+      !delayCheckUnavailableOrStale
+    ) {
       return null;
     }
 
@@ -860,7 +871,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2.5">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-amber-900">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              Missing item notice (Sheet lookup)
+              Missing item notice
             </div>
             <div className="space-y-2">
               {missingItemNotices.map((notice) => (
@@ -869,7 +880,8 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                   className="rounded-lg border border-amber-200 bg-white p-3 text-xs space-y-1"
                 >
                   <div className="font-semibold text-zinc-900">
-                    {notice.quantity} × {notice.itemTitle}
+                    {notice.quantity !== null ? `${notice.quantity} × ` : ''}
+                    {notice.itemTitle}
                   </div>
                   <div className="font-mono text-zinc-700">
                     SKU: {formatDisplaySku(notice.sku, notice.shortSku)} · Shipment{' '}
@@ -878,6 +890,17 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {missingCheckUnavailable && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-800" />
+            <span>
+              <strong>Missing item notices:</strong>{' '}
+              {warehouseNotices.missingItemsCheckMessage ||
+                "We couldn't check warehouse notices right now."}
+            </span>
           </div>
         )}
 
@@ -893,8 +916,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
               </span>
             </div>
             <p className="text-zinc-900 font-medium leading-relaxed">
-              This order was found in the UNFULFILLMENT alert email and is noted to be{' '}
-              <strong>UNFULFILLED</strong>.
+              This order is noted as <strong>UNFULFILLED</strong> in warehouse dispatch notices.
             </p>
             {fulfilmentDelay.moreThanThreeWorkingDays ? (
               <div className="space-y-2 pt-1">
@@ -914,12 +936,22 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                   Request feedback
                 </button>
               </div>
-            ) : (
+            ) : fulfilmentDelay.paidDateLabel ? (
               <p className="rounded-lg border border-amber-200 bg-white px-3 py-2 text-amber-950 font-medium">
-                Please check back after 3 working days from payment
-                {fulfilmentDelay.paidDateLabel ? ` (${fulfilmentDelay.paidDateLabel})` : ''}.
+                Please check back after 3 working days from payment ({fulfilmentDelay.paidDateLabel}).
               </p>
-            )}
+            ) : null}
+          </div>
+        )}
+
+        {delayCheckUnavailableOrStale && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 flex items-center gap-2">
+            <Clock className="w-4 h-4 shrink-0 text-amber-800" />
+            <span>
+              <strong>Fulfilment delay notices:</strong>{' '}
+              {warehouseNotices.fulfilmentDelayCheckMessage ||
+                "We couldn't check warehouse notices right now."}
+            </span>
           </div>
         )}
       </>
@@ -1029,7 +1061,10 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                           {matchedMissing && (
                             <div className="inline-flex items-center gap-1 rounded bg-amber-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-950 mb-1">
                               <AlertTriangle className="w-3 h-3 shrink-0" />
-                              Missing item noted ({matchedMissing.quantity} short-shipped)
+                              Missing item noted
+                              {matchedMissing.quantity !== null
+                                ? ` (${matchedMissing.quantity} short-shipped)`
+                                : ''}
                             </div>
                           )}
                           <div className="font-semibold text-zinc-900 leading-snug">{item.title}</div>
@@ -1048,6 +1083,80 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             </div>
           );
         })}
+      </div>
+    );
+  }
+
+  function renderShopifyOrderCard() {
+    const products = shopifyOrder?.data?.products || [];
+    const createdAt = shopifyOrder?.data?.createdAt || null;
+    const hasNextPage = Boolean(shopifyOrder?.data?.hasNextPage);
+    const unavailableMessage =
+      shopifyOrder?.meta.statusMessage || 'Product details are unavailable for this order.';
+
+    return (
+      <div className="rounded-2xl border border-zinc-200 bg-white overflow-hidden">
+        <div className="px-4 py-3 flex items-center gap-2.5 text-sm font-medium text-zinc-800">
+          <Calendar className="w-4 h-4 text-zinc-600 shrink-0" aria-hidden="true" />
+          <span>{formatShopifyOrderDateSast(createdAt)}</span>
+        </div>
+
+        <div className="border-t border-zinc-200/80" />
+
+        {products.length === 0 ? (
+          <div className="px-4 py-3 text-xs text-zinc-600">{unavailableMessage}</div>
+        ) : (
+          <div className="divide-y divide-zinc-100">
+            {products.map((product, idx) => {
+              const imgFailed = Boolean(failedShopifyImages[idx]);
+              const showImg = Boolean(product.imageUrl && !imgFailed);
+              return (
+                <div
+                  key={`${product.sku || product.title}-${idx}`}
+                  className="px-4 py-3 flex items-center gap-3"
+                >
+                  <div className="w-12 h-12 rounded-lg border border-zinc-200 bg-zinc-50 flex items-center justify-center overflow-hidden shrink-0">
+                    {showImg ? (
+                      <img
+                        src={product.imageUrl!}
+                        alt={product.imageAltText || product.title}
+                        className="w-full h-full object-contain"
+                        onError={() =>
+                          setFailedShopifyImages((prev) => ({
+                            ...prev,
+                            [idx]: true,
+                          }))
+                        }
+                      />
+                    ) : (
+                      <Package className="w-5 h-5 text-zinc-400" aria-hidden="true" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-zinc-900 leading-snug">
+                      {product.title}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-600">
+                      <span className="inline-flex items-center justify-center min-w-[24px] px-2 py-0.5 rounded-md bg-zinc-100 font-medium text-zinc-700 tabular-nums">
+                        {product.quantity}
+                      </span>
+                      {product.sku && <span className="font-mono text-zinc-600">{product.sku}</span>}
+                      {product.variantTitle && (
+                        <span className="text-zinc-500">· {product.variantTitle}</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {hasNextPage && (
+          <div className="px-4 py-2 border-t border-zinc-100 bg-zinc-50 text-[11px] text-zinc-600">
+            More items exist on this order.
+          </div>
+        )}
       </div>
     );
   }
@@ -1102,13 +1211,13 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             <div className="w-full max-w-md rounded-2xl bg-white border border-zinc-200 shadow-2xl overflow-hidden">
               <div className="px-5 py-4 border-b border-zinc-200 flex items-center justify-between gap-3">
                 <h2 id="damaged-modal-title" className="text-base font-bold text-zinc-900">
-                  Damaged item notice
+                  Damaged or incorrect item notice
                 </h2>
                 <button
                   type="button"
                   onClick={() => setDamagedModalItem(null)}
                   className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
-                  aria-label="Close damaged item notice"
+                  aria-label="Close damaged or incorrect item notice"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -1119,7 +1228,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                   <span className="font-mono text-xs">
                     {formatDisplaySku(damagedModalItem.sku)}
                   </span>
-                  ) arrived damaged.
+                  ) arrived damaged or incorrect.
                 </p>
                 <div className="rounded-xl border border-[#DCE2D4] bg-[#F3F5F0] p-4 space-y-2.5">
                   <p className="text-xs font-semibold text-zinc-900">
@@ -1160,7 +1269,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             <div className="w-full max-w-md rounded-2xl bg-white border border-zinc-200 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
               <div className="px-5 py-4 border-b border-zinc-200 flex items-center justify-between gap-3">
                 <h2 id="cannot-submit-modal-title" className="text-base font-bold text-zinc-900">
-                  Cannot submit return
+                  I cannot submit a return request
                 </h2>
                 <button
                   type="button"
@@ -1347,16 +1456,16 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
               <span className="w-8 h-8 rounded-lg bg-[#3B4D2B] text-white font-display font-bold text-sm grid place-items-center shrink-0">
                 JA
               </span>
-              <span className="font-display text-xl font-bold tracking-tight text-zinc-900 whitespace-nowrap">
-                Jeep Apparel
+              <span className="font-display text-base sm:text-lg font-bold tracking-tight text-zinc-900 leading-tight">
+                Jeep Apparel SA Online
               </span>
             </div>
             <button
               type="button"
               onClick={onSignOut}
-              className="min-h-[40px] px-2.5 text-xs font-semibold text-zinc-600 hover:text-zinc-900 rounded-lg hover:bg-[#F3F5F0] transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[36px] rounded-xl bg-[#3B4D2B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#2C3B20] transition-colors whitespace-nowrap shrink-0"
             >
-              Switch order
+              Exit order
             </button>
           </div>
 
@@ -1404,58 +1513,17 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                 </div>
               </div>
 
+              {renderShopifyOrderCard()}
               {renderShipmentCards()}
               {renderMissingAndDelayCards()}
             </div>
 
             {/* Return Status Overview on Order Details */}
-            {order.returnGo.meta.status === 'unavailable' ? (
-              <div className="rounded-xl border border-zinc-300 bg-zinc-50 p-3.5 text-xs text-zinc-700">
-                Return status check is temporarily unavailable right now.
+            {returnsList.length > 0 && (
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-3 text-xs text-zinc-800 flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 text-[#3B4D2B] shrink-0" />
+                <span className="font-semibold">We've found a return request.</span>
               </div>
-            ) : (
-              returnsList.length > 0 && (
-                <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-[#3B4D2B]">
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Return status
-                  </div>
-                  {returnsList.map((rma) => (
-                    <div
-                      key={rma.rmaNumber}
-                      className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-zinc-900">{rma.rmaNumber}</span>
-                        <span className="font-semibold text-[#3B4D2B]">{rma.returnStatus}</span>
-                      </div>
-                      <div className="text-zinc-700">
-                        {rma.resolutionType}
-                        {rma.trackingNumber ? ` · Tracking ${rma.trackingNumber}` : ''}
-                      </div>
-                      {rma.items.length > 0 && (
-                        <ul className="border-t border-zinc-200 pt-1.5 space-y-1">
-                          {rma.items.map((item, idx) => (
-                            <li
-                              key={`${rma.rmaNumber}-overview-${idx}`}
-                              className="flex items-start justify-between gap-2 text-zinc-700"
-                            >
-                              <span className="min-w-0">
-                                {item.title}
-                                {item.returnReason && item.returnReason !== 'Not specified'
-                                  ? ` (${item.returnReason})`
-                                  : ''}
-                              </span>
-                              <span className="font-mono shrink-0">×{item.quantity}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      <p className="text-[11px] text-zinc-500">{rma.refundNote}</p>
-                    </div>
-                  ))}
-                </div>
-              )
             )}
 
             <div>
@@ -1465,8 +1533,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
               <div className="mt-3 space-y-2.5">
                 {QUERY_OPTIONS.map((option) => {
                   const isReturnGreyedOut =
-                    (option.id === 'check_return' || option.id === 'check_refund') &&
-                    returnsList.length === 0;
+                    option.id === 'check_return' && returnsList.length === 0;
                   return (
                     <button
                       key={option.id}
@@ -1515,7 +1582,12 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
           <div className="px-5 py-3.5 border-t border-zinc-200 bg-zinc-50 text-center text-xs text-zinc-600">
             Need something else?{' '}
             <a
-              href={safeSupportMailto(order.supportReply.mailtoHref)}
+              href={buildReplyDirectlyMailtoHref({
+                supportEmail: order.supportReply.supportEmail,
+                fallbackMailtoHref: order.supportReply.mailtoHref,
+                ticketNumber: order.supportReply.ticketNumber,
+                orderNumber: order.orderNumber,
+              })}
               className="font-semibold text-[#3B4D2B] underline underline-offset-4 hover:text-[#2C3B20]"
             >
               Reply directly to your support email
@@ -1585,20 +1657,63 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             </h2>
 
             <dl className="space-y-1.5 text-sm">
-              <div className="flex flex-col sm:flex-row sm:gap-2">
-                <dt className="font-semibold opacity-75 sm:min-w-[116px] shrink-0">
-                  Latest update:
-                </dt>
-                <dd className="font-medium">{answer.latestUpdate}</dd>
-              </div>
-              <div className="flex flex-col sm:flex-row sm:gap-2">
-                <dt className="font-semibold opacity-75 sm:min-w-[116px] shrink-0">
-                  Last updated:
-                </dt>
-                <dd className="font-mono text-xs sm:text-sm tabular-nums">
-                  {formatDateTimeSast(answer.lastUpdated)}
-                </dd>
-              </div>
+              {selectedIntent === 'check_return' && answer.primaryRma ? (
+                <>
+                  <div className="flex flex-col sm:flex-row sm:gap-2">
+                    <dt className="font-semibold opacity-75 sm:min-w-[150px] shrink-0">
+                      Return Reference ID:
+                    </dt>
+                    <dd className="font-mono font-bold">{answer.primaryRma.rmaNumber}</dd>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:gap-2">
+                    <dt className="font-semibold opacity-75 sm:min-w-[150px] shrink-0">
+                      Return Resolution:
+                    </dt>
+                    <dd className="font-medium">{answer.primaryRma.resolutionType}</dd>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:gap-2">
+                    <dt className="font-semibold opacity-75 sm:min-w-[150px] shrink-0">
+                      Last updated:
+                    </dt>
+                    <dd className="font-mono text-xs sm:text-sm tabular-nums">
+                      {formatDateTimeSast(answer.lastUpdated)}
+                    </dd>
+                  </div>
+                  {answer.primaryRma.items.length > 0 && (
+                    <div className="pt-2 border-t border-zinc-200/60 space-y-1 mt-2">
+                      <div className="text-xs font-semibold opacity-75 uppercase tracking-wide">
+                        Items for return:
+                      </div>
+                      {answer.primaryRma.items.map((it, idx) => (
+                        <div key={idx} className="text-xs text-zinc-800 flex items-start justify-between gap-2">
+                          <span>
+                            {it.title} ({it.returnReason || 'Not specified'}) ·{' '}
+                            <span className="font-mono">{it.sku}</span>
+                          </span>
+                          <span className="font-mono shrink-0">×{it.quantity}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-col sm:flex-row sm:gap-2">
+                    <dt className="font-semibold opacity-75 sm:min-w-[116px] shrink-0">
+                      Latest update:
+                    </dt>
+                    <dd className="font-medium">{answer.latestUpdate}</dd>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:gap-2">
+                    <dt className="font-semibold opacity-75 sm:min-w-[116px] shrink-0">
+                      Last updated:
+                    </dt>
+                    <dd className="font-mono text-xs sm:text-sm tabular-nums">
+                      {formatDateTimeSast(answer.lastUpdated)}
+                    </dd>
+                  </div>
+                </>
+              )}
             </dl>
           </div>
 
@@ -1671,7 +1786,32 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
 
           <div className="rounded-xl border border-zinc-200 bg-white p-4">
             <h2 className="text-sm font-bold text-zinc-900">What happens next?</h2>
-            <p className="mt-1 text-sm text-zinc-600 leading-relaxed">{answer.nextText}</p>
+            <p className="mt-1 text-sm text-zinc-600 leading-relaxed">
+              {selectedIntent === 'check_return' &&
+              answer.primaryRma &&
+              /approved|collection|transit|received/i.test(answer.primaryRma.returnStatus) ? (
+                <>
+                  The courier will be in contact to collect the item(s) for return.
+                  {answer.primaryRma.trackingNumber?.trim() && answer.trackingUrl && (
+                    <>
+                      {' '}
+                      Your return tracking reference is:{' '}
+                      <a
+                        href={answer.trackingUrl}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        className="font-mono font-bold text-[#3B4D2B] underline underline-offset-2"
+                      >
+                        {answer.primaryRma.trackingNumber.trim()}
+                      </a>
+                      .
+                    </>
+                  )}
+                </>
+              ) : (
+                answer.nextText
+              )}
+            </p>
           </div>
 
           {selectedIntent === 'missing_item' && (
@@ -1795,7 +1935,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
           {selectedIntent === 'damaged_item' && (
             <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3">
               <div className="text-xs font-bold uppercase tracking-wide text-[#3B4D2B]">
-                Select the item that arrived damaged
+                Select the damaged or incorrect item
               </div>
               {selectableOrderItems.length === 0 ? (
                 <p className="text-xs text-zinc-600">
@@ -1847,9 +1987,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
             </div>
           )}
 
-          {(selectedIntent === 'order_status' ||
-            selectedIntent === 'missing_item' ||
-            selectedIntent === 'wrong_item') &&
+          {(selectedIntent === 'order_status' || selectedIntent === 'missing_item') &&
             orderSummaryData && (
               <div className="rounded-xl border border-zinc-200 bg-white overflow-hidden">
                 <div className="px-4 py-3 border-b border-zinc-200 bg-zinc-50 flex items-center justify-between">
@@ -1883,69 +2021,6 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
 
           {(selectedIntent === 'order_status' || selectedIntent === 'missing_item') &&
             renderShipmentCards()}
-
-          {(selectedIntent === 'check_return' || selectedIntent === 'check_refund') && (
-            <div className="rounded-xl border border-zinc-200 bg-white overflow-hidden">
-              <div className="px-4 py-3 border-b border-zinc-200 bg-zinc-50 flex items-center gap-1.5 text-xs font-bold text-zinc-900">
-                <RotateCcw className="w-3.5 h-3.5 text-[#3B4D2B]" />
-                Return status
-              </div>
-
-              <div className="p-4 space-y-3 text-sm">
-                {selectedIntent === 'check_refund' && orderSummaryData && (
-                  <div className="flex items-center justify-between border-b border-zinc-100 pb-3 text-xs">
-                    <span className="text-zinc-600">
-                      Payment status:{' '}
-                      <strong className="text-zinc-900">
-                        {FINANCIAL_LABELS[orderSummaryData.paymentStatus]}
-                      </strong>
-                    </span>
-                    <span className="font-mono font-semibold text-zinc-900 tabular-nums">
-                      {formatMoney(orderSummaryData.currency, orderSummaryData.totalPrice)}
-                    </span>
-                  </div>
-                )}
-
-                {order.returnGo.meta.status === 'unavailable' ? (
-                  <p className="text-xs text-red-800">
-                    Return records could not be loaded right now.
-                  </p>
-                ) : returnsList.length === 0 ? (
-                  <p className="text-xs text-zinc-600">No return logged for this order.</p>
-                ) : (
-                  <div className="space-y-3">
-                    {returnsList.map((rma) => (
-                      <div
-                        key={rma.rmaNumber}
-                        className="rounded-lg border border-zinc-200 p-3 space-y-2 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-zinc-900">{rma.returnStatus}</span>
-                          <span className="font-mono text-zinc-500">{rma.rmaNumber}</span>
-                        </div>
-                        <div className="text-zinc-600">
-                          {rma.resolutionType}
-                          {rma.trackingNumber ? ` · Tracking ${rma.trackingNumber}` : ''}
-                        </div>
-                        <p className="text-zinc-700">{rma.refundNote}</p>
-                        {rma.items.map((item, idx) => (
-                          <div
-                            key={`${rma.rmaNumber}-i-${idx}`}
-                            className="border-t border-zinc-100 pt-1.5 flex justify-between gap-2 text-zinc-600"
-                          >
-                            <span className="truncate">
-                              {item.title} ({item.returnReason})
-                            </span>
-                            <span className="font-mono shrink-0">×{item.quantity}</span>
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
 
           {answer.needsCloserLook && (
             <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3">
@@ -2025,7 +2100,10 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                 missingItemsSummary:
                   missingItemNotices.length > 0
                     ? missingItemNotices
-                        .map((m) => `${m.quantity} x ${m.sku} (${m.shipmentReference})`)
+                        .map(
+                          (m) =>
+                            `${m.quantity !== null ? `${m.quantity} x ` : ''}${m.sku} (${m.shipmentReference})`
+                        )
                         .join('; ')
                     : null,
                 customerNotes,

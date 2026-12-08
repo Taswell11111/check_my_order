@@ -4,6 +4,7 @@ import type {
   CustomerOrderSummarySectionDTO,
   CustomerParcelNinjaSectionDTO,
   CustomerReturnGoSectionDTO,
+  CustomerShopifyOrderSectionDTO,
   CustomerSupportReplyDTO,
   CustomerWarehouseNoticesSectionDTO,
   MissingItemCheckResultDTO,
@@ -16,6 +17,7 @@ import type { CustomerOrderProvider } from './orderProvider.ts';
 import { MockParcelNinjaProvider, type ParcelNinjaProvider } from './parcelNinjaProvider.ts';
 import { MockReturnGoProvider, type ReturnGoProvider } from './returnGoProvider.ts';
 import type { OrderSectionCache } from './sectionCache.ts';
+import type { ShopifyMcpOrderProvider } from './shopifyMcpProvider.ts';
 
 export type SimulatedSourceOutage =
   | 'orderSummary'
@@ -34,6 +36,7 @@ export type SimulatedSourceOutage =
 export class OrderAggregationService {
   private readonly config: StoreIntegrationConfig;
   private readonly orderProvider: CustomerOrderProvider;
+  private readonly shopifyMcpProvider?: ShopifyMcpOrderProvider;
   private readonly parcelNinjaProvider: ParcelNinjaProvider;
   private readonly returnGoProvider: ReturnGoProvider;
   private readonly warehouseNoticeProvider: WarehouseNoticeProvider;
@@ -44,6 +47,7 @@ export class OrderAggregationService {
   constructor(params: {
     config: StoreIntegrationConfig;
     orderProvider: CustomerOrderProvider;
+    shopifyMcpProvider?: ShopifyMcpOrderProvider;
     parcelNinjaProvider: ParcelNinjaProvider;
     returnGoProvider: ReturnGoProvider;
     warehouseNoticeProvider: WarehouseNoticeProvider;
@@ -53,6 +57,7 @@ export class OrderAggregationService {
   }) {
     this.config = params.config;
     this.orderProvider = params.orderProvider;
+    this.shopifyMcpProvider = params.shopifyMcpProvider;
     this.parcelNinjaProvider = params.parcelNinjaProvider;
     this.returnGoProvider = params.returnGoProvider;
     this.warehouseNoticeProvider = params.warehouseNoticeProvider;
@@ -130,6 +135,78 @@ export class OrderAggregationService {
           servedFromCache: false,
           statusMessage: 'Order summary service is temporarily unavailable.',
           demoMode: isDemo,
+        },
+        data: null,
+      };
+    }
+  }
+
+  private async resolveShopifyOrderSection(
+    session: VerifiedCustomerSession
+  ): Promise<CustomerShopifyOrderSectionDTO> {
+    const orderNumber = session.orderNumber;
+    const isDemo = this.config.parcelNinjaRequestedMode !== 'live';
+
+    if (!this.shopifyMcpProvider || (isDemo && orderNumber.toUpperCase().startsWith('#JA-'))) {
+      return {
+        meta: {
+          sourceName: 'Shopify',
+          status: 'empty',
+          lastUpdatedAt: null,
+          servedFromCache: false,
+          statusMessage: 'Product details are unavailable for this order.',
+          demoMode: isDemo,
+        },
+        data: null,
+      };
+    }
+
+    const fresh = this.cache.getFresh<CustomerShopifyOrderSectionDTO>(
+      session,
+      orderNumber,
+      'shopifyOrder'
+    );
+    if (fresh) {
+      return {
+        ...fresh.payload,
+        meta: {
+          ...fresh.payload.meta,
+          servedFromCache: true,
+        },
+      };
+    }
+
+    try {
+      const section = await this.shopifyMcpProvider.getOrderForVerifiedOrder(orderNumber);
+      if (section.meta.status === 'available' || section.meta.status === 'empty') {
+        this.cache.set(session, orderNumber, 'shopifyOrder', section);
+      }
+      return section;
+    } catch {
+      const stale = this.cache.getStaleFallback<CustomerShopifyOrderSectionDTO>(
+        session,
+        orderNumber,
+        'shopifyOrder'
+      );
+      if (stale) {
+        return {
+          ...stale.payload,
+          meta: {
+            ...stale.payload.meta,
+            status: 'stale',
+            servedFromCache: true,
+            lastUpdatedAt: stale.cachedAtIso,
+          },
+        };
+      }
+      return {
+        meta: {
+          sourceName: 'Shopify',
+          status: 'unavailable',
+          lastUpdatedAt: null,
+          servedFromCache: false,
+          statusMessage: 'Product details are temporarily unavailable.',
+          demoMode: false,
         },
         data: null,
       };
@@ -282,11 +359,17 @@ export class OrderAggregationService {
     session: VerifiedCustomerSession,
     parcelNinja: CustomerParcelNinjaSectionDTO,
     paidDateIso: string | null,
-    simulateFailure?: SimulatedSourceOutage
+    orderFulfillmentStatus?: CustomerOrderSummarySectionDTO['data'] extends infer D
+      ? D extends { fulfillmentStatus: infer F }
+        ? F | null
+        : null
+      : null,
+    simulateFailure?: SimulatedSourceOutage,
+    bypassCache = false
   ): Promise<CustomerWarehouseNoticesSectionDTO> {
     const orderNumber = session.orderNumber;
 
-    if (simulateFailure !== 'warehouseNotices') {
+    if (!bypassCache && simulateFailure !== 'warehouseNotices') {
       const fresh = this.cache.getFresh<CustomerWarehouseNoticesSectionDTO>(
         session,
         orderNumber,
@@ -312,6 +395,7 @@ export class OrderAggregationService {
         orderNumber,
         shipments: parcelNinja.shipments,
         paidDateIso,
+        orderFulfillmentStatus: orderFulfillmentStatus || null,
       });
 
       if (section.meta.status === 'available' || section.meta.status === 'empty') {
@@ -325,12 +409,16 @@ export class OrderAggregationService {
           status: 'unavailable',
           lastUpdatedAt: null,
           servedFromCache: false,
-          statusMessage: 'Missing item and fulfilment delay check is temporarily unavailable.',
+          statusMessage: "We couldn't check warehouse notices right now.",
           demoMode: false,
         },
         missingItems: [],
         fulfilmentDelay: null,
         needsReview: false,
+        missingItemsCheckStatus: 'unavailable',
+        missingItemsCheckMessage: "We couldn't check warehouse notices right now.",
+        fulfilmentDelayCheckStatus: 'unavailable',
+        fulfilmentDelayCheckMessage: "We couldn't check warehouse notices right now.",
       };
     }
   }
@@ -431,8 +519,9 @@ export class OrderAggregationService {
       this.cache.set(session, session.orderNumber, 'parcelNinja', options.preloadedParcelNinja);
     }
 
-    const [orderSummary, parcelNinja, returnGo] = await Promise.all([
+    const [orderSummary, shopifyOrder, parcelNinja, returnGo] = await Promise.all([
       this.resolveOrderSummarySection(session, simulateFailure),
+      this.resolveShopifyOrderSection(session),
       options?.preloadedParcelNinja
         ? Promise.resolve(options.preloadedParcelNinja)
         : this.resolveParcelNinjaSection(session, simulateFailure),
@@ -441,6 +530,7 @@ export class OrderAggregationService {
 
     if (
       orderSummary.meta.status !== 'available' &&
+      shopifyOrder.meta.status !== 'available' &&
       parcelNinja.shipments.length === 0 &&
       returnGo.returns.length === 0 &&
       parcelNinja.meta.status !== 'available' &&
@@ -455,9 +545,21 @@ export class OrderAggregationService {
     }
 
     const shipmentRefs = parcelNinja.shipments.map((s) => s.shipmentReference);
-    const paidDateIso = orderSummary.data?.createdAt || parcelNinja.orderCreatedAtIso || null;
+    const paidDateIso =
+      orderSummary.data?.createdAt ||
+      shopifyOrder.data?.createdAt ||
+      parcelNinja.orderCreatedAtIso ||
+      null;
+    const orderFulfillmentStatus = orderSummary.data?.fulfillmentStatus || null;
     const [warehouseNotices, freshdeskNotices, supportReply] = await Promise.all([
-      this.resolveWarehouseNoticesSection(session, parcelNinja, paidDateIso, simulateFailure),
+      this.resolveWarehouseNoticesSection(
+        session,
+        parcelNinja,
+        paidDateIso,
+        orderFulfillmentStatus,
+        simulateFailure,
+        Boolean(options?.preloadedParcelNinja)
+      ),
       this.resolveFreshdeskNoticeSection(session, shipmentRefs, simulateFailure),
       this.resolveSupportReply(session, shipmentRefs, simulateFailure),
     ]);
@@ -477,6 +579,7 @@ export class OrderAggregationService {
           : null,
         supportReply,
         orderSummary,
+        shopifyOrder,
         parcelNinja,
         returnGo,
         warehouseNotices,
@@ -510,7 +613,8 @@ export class OrderAggregationService {
     const warehouseNotices = await this.resolveWarehouseNoticesSection(
       session,
       parcelNinja,
-      orderSummary.data?.createdAt || parcelNinja.orderCreatedAtIso || null
+      orderSummary.data?.createdAt || parcelNinja.orderCreatedAtIso || null,
+      orderSummary.data?.fulfillmentStatus || null
     );
 
     const matchedLineItem = orderSummary.data?.lineItems.find(
@@ -528,14 +632,23 @@ export class OrderAggregationService {
       .filter((ref) => /^SHP-[A-Z0-9-]+$/i.test(ref));
 
     const targetSkuUpper = selectedSku.toUpperCase();
+    const targetShortSku = targetSkuUpper.replace(/^[A-Z]\d{2,4}-/, '');
     const matchedMissing =
-      warehouseNotices.missingItems.find(
-        (m) => m.sku.trim().toUpperCase() === targetSkuUpper
-      ) || null;
+      warehouseNotices.missingItems.find((m) => {
+        const mSku = m.sku.trim().toUpperCase();
+        const mShort = (m.shortSku || mSku.replace(/^[A-Z]\d{2,4}-/, '')).trim().toUpperCase();
+        return (
+          mSku === targetSkuUpper ||
+          mShort === targetSkuUpper ||
+          (Boolean(targetShortSku) && (mSku === targetShortSku || mShort === targetShortSku))
+        );
+      }) || null;
 
-    const sourceUnavailable = warehouseNotices.meta.status === 'unavailable';
+    const sourceUnavailable =
+      warehouseNotices.missingItemsCheckStatus === 'unavailable' ||
+      (!warehouseNotices.missingItemsCheckStatus && warehouseNotices.meta.status === 'unavailable');
     const confirmedMissing = Boolean(matchedMissing);
-    const needsReview = !confirmedMissing && warehouseNotices.needsReview;
+    const needsReview = !confirmedMissing && warehouseNotices.needsReview && !sourceUnavailable;
 
     const paymentStatus = orderSummary.data?.paymentStatus;
     const refundStatus: MissingItemCheckResultDTO['refundStatus'] = !paymentStatus

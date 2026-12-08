@@ -2,6 +2,7 @@ import type { VerifiedCustomerSession } from '../middleware/customerAccess.ts';
 
 export type CacheSourceKey =
   | 'orderSummary'
+  | 'shopifyOrder'
   | 'parcelNinja'
   | 'returnGo'
   | 'warehouseNotices'
