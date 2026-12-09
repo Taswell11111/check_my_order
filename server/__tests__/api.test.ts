@@ -998,7 +998,8 @@ test('LiveParcelNinjaProvider resolves display names from GET /inventory/:sku an
 
     const emptySection = await pnProvider.getShipmentsForVerifiedOrder('J23504');
     assert.equal(emptySection.channelIdNotFound, true);
-    assert.equal(emptySection.meta.statusMessage?.includes('EXCEPTION'), true);
+    assert.equal(emptySection.meta.statusMessage?.includes('EXCEPTION'), false);
+    assert.equal(emptySection.meta.statusMessage, 'Tracking isn’t available yet.');
   } finally {
     await new Promise<void>((resolve, reject) => pnServer.close((err) => (err ? reject(err) : resolve())));
     if (prevUser === undefined) delete process.env.JEEP_APPAREL_WAREHOUSE_API_USERNAME;
@@ -1007,73 +1008,6 @@ test('LiveParcelNinjaProvider resolves display names from GET /inventory/:sku an
     else process.env.JEEP_APPAREL_WAREHOUSE_API_PASSWORD = prevPass;
     if (prevStore === undefined) delete process.env.JEEP_APPAREL_WAREHOUSE_STORE_ID;
     else process.env.JEEP_APPAREL_WAREHOUSE_STORE_ID = prevStore;
-  }
-});
-
-test('POST /api/orders/view returns EXCEPTION portal state when channelId is not found in ParcelNinja and Freshdesk confirms ownership, while failing closed otherwise', async () => {
-  const srv = await startTestServer({
-    parcelNinjaRequestedMode: 'live',
-    returnGoRequestedMode: 'mock',
-    parcelNinjaProvider: {
-      mode: 'live',
-      verifyAndGetShipmentsForOrder: async () => ({ ok: false, reason: 'CHANNEL_ID_NOT_FOUND' }),
-      getShipmentsForVerifiedOrder: async () => ({
-        meta: {
-          sourceName: 'ParcelNinja',
-          status: 'empty',
-          lastUpdatedAt: new Date().toISOString(),
-          servedFromCache: false,
-          statusMessage: 'EXCEPTION: Order channel ID not found in ParcelNinja outbound dispatch.',
-          demoMode: false,
-        },
-        channelIdNotFound: true,
-        shipments: [],
-      }),
-    },
-    freshdeskNoticeProvider: {
-      getNoticesForVerifiedShipments: async () => ({
-        meta: {
-          sourceName: 'Freshdesk',
-          status: 'empty',
-          lastUpdatedAt: new Date().toISOString(),
-          servedFromCache: false,
-          statusMessage: null,
-          demoMode: false,
-        },
-        notices: [],
-      }),
-      resolvePublicSupportEmail: async () => 'service@jeepapparel.co.za',
-      lookupSupportReplyForVerifiedCustomer: async () => ({
-        status: 'ticket_found',
-        ticketNumber: '#918000',
-        supportEmail: 'service@jeepapparel.co.za',
-        mailtoHref: 'mailto:service@jeepapparel.co.za?subject=J23504',
-      }),
-      verifyOrderOwnershipViaFreshdesk: async ({ orderNumber, email }) =>
-        orderNumber.toUpperCase() === 'J23504' && email.toLowerCase() === 'customer@example.co.za',
-    },
-  });
-
-  try {
-    const denied = await fetch(`${srv.baseUrl}/api/orders/view`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderNumber: 'J23504', email: 'other@example.co.za' }),
-    });
-    assert.equal(denied.status, 401);
-
-    const allowed = await fetch(`${srv.baseUrl}/api/orders/view`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderNumber: 'J23504', email: 'customer@example.co.za' }),
-    });
-    assert.equal(allowed.status, 200);
-    const body = (await allowed.json()) as ViewOrderResponseDTO;
-    assert.equal(body.order.parcelNinja.channelIdNotFound, true);
-    assert.equal(body.order.parcelNinja.meta.statusMessage?.includes('EXCEPTION'), true);
-    assert.equal(body.order.parcelNinja.shipments.length, 0);
-  } finally {
-    await srv.close();
   }
 });
 

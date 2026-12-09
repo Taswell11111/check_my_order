@@ -15,6 +15,12 @@ export interface StoreIntegrationConfig {
   returnGoBaseUrl: string;
   parcelNinjaBaseUrl: string;
   shopifyMcpUrl: string;
+  /** Server-side candidate verifier MCP endpoint (Phase 1 Preview fallback only). Never exposed to browser. */
+  shopifyMcpVerifyUrl: string;
+  /** Server-side staged contact-candidate MCP endpoint (post-verification missing contact lookup only). Never exposed to browser. */
+  shopifyMcpContactUrl: string | null;
+  /** Server-side feature flag for Shopify verification fallback; defaults strictly to false. */
+  enableShopifyVerificationFallback: boolean;
   /** Private server-side store UUID for Jeep Apparel ONLY; never exposed to browser. */
   parcelNinjaStoreId: string | null;
   /** Read-only Freshdesk support lookup scoped strictly to eComplete Customer Service Team (24000009265) and Jeep Apparel (24000009038). */
@@ -93,6 +99,12 @@ export function loadStoreConfig(): StoreIntegrationConfig {
       process.env.PARCELNINJA_BASE_URL || 'https://storeapi.parcelninja.com/api/v1'
     ).trim(),
     shopifyMcpUrl: 'https://shopify-jeepnew-readonly-med4zejlza-bq.a.run.app/mcp',
+    shopifyMcpVerifyUrl:
+      'https://verify-candidate---shopify-jeepnew-readonly-med4zejlza-bq.a.run.app/mcp',
+    shopifyMcpContactUrl:
+      process.env.JEEP_SHOPIFY_MCP_CONTACT_URL?.trim() || null,
+    enableShopifyVerificationFallback:
+      process.env.ENABLE_SHOPIFY_VERIFICATION_FALLBACK?.trim().toLowerCase() === 'true',
     parcelNinjaStoreId,
     freshdeskDomain: (process.env.FRESHDESK_DOMAIN || 'ecomplete.freshdesk.com').trim(),
     freshdeskCsGroupId: Number.isFinite(parsedFreshdeskGroup)

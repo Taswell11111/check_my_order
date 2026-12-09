@@ -16,10 +16,6 @@ export interface FreshdeskNoticeProvider {
     orderNumber: string;
     shipmentReferences: string[];
   }): Promise<CustomerSupportReplyDTO>;
-  verifyOrderOwnershipViaFreshdesk(params: {
-    orderNumber: string;
-    email: string;
-  }): Promise<boolean>;
 }
 
 const EMAIL_REDACT_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
@@ -501,99 +497,6 @@ export class LiveFreshdeskNoticeProvider implements FreshdeskNoticeProvider {
         supportEmail: resolvedFallbackEmail,
         mailtoHref: buildMailto(resolvedFallbackEmail, null),
       };
-    }
-  }
-
-  public async verifyOrderOwnershipViaFreshdesk(params: {
-    orderNumber: string;
-    email: string;
-  }): Promise<boolean> {
-    const apiKey = await this.secretManager.getFreshdeskApiKey();
-    const bareOrder = params.orderNumber.trim().toUpperCase().replace(/^#/, '');
-    const normalizedEmail = params.email.trim().toLowerCase();
-    if (!apiKey || !bareOrder || !normalizedEmail || !normalizedEmail.includes('@')) {
-      return false;
-    }
-
-    const allowedGroups = new Set<number>([
-      this.config.freshdeskJeepGroupId,
-      this.config.freshdeskCsGroupId,
-    ]);
-    const disallowedOtherBrandGroups = new Set<number>([24000009010, 24000009035]);
-    const escapedOrder = bareOrder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const orderRegex = new RegExp(`(?<![A-Z0-9])#?${escapedOrder}(?![A-Z0-9])`, 'i');
-
-    type RawTicket = {
-      id: number;
-      group_id?: number | null;
-      subject?: string;
-      description_text?: string;
-      description?: string;
-      custom_fields?: Record<string, unknown>;
-    };
-
-    try {
-      let tickets: RawTicket[] = [];
-      try {
-        const direct = await this.fetchFreshdeskJson<RawTicket[]>(
-          `/tickets?email=${encodeURIComponent(normalizedEmail)}`,
-          apiKey
-        );
-        if (Array.isArray(direct)) tickets = direct;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (!msg.includes('HTTP 404')) {
-          const contacts = await this.fetchFreshdeskJson<Array<{ id: number }>>(
-            `/contacts?email=${encodeURIComponent(normalizedEmail)}`,
-            apiKey
-          );
-          const contactId = Array.isArray(contacts) ? contacts[0]?.id : undefined;
-          if (contactId) {
-            const byRequester = await this.fetchFreshdeskJson<RawTicket[]>(
-              `/tickets?requester_id=${contactId}`,
-              apiKey
-            );
-            if (Array.isArray(byRequester)) tickets = byRequester;
-          }
-        }
-      }
-
-      const scopedTickets = tickets.filter((t) => {
-        const gid = t.group_id !== null && t.group_id !== undefined ? Number(t.group_id) : null;
-        if (gid !== null && disallowedOtherBrandGroups.has(gid)) return false;
-        if (gid !== null && !allowedGroups.has(gid)) return false;
-        if (t.subject && /\b(diesel|reebok)\b/i.test(t.subject)) return false;
-        return true;
-      });
-
-      for (const ticket of scopedTickets) {
-        const cfText = ticket.custom_fields
-          ? Object.values(ticket.custom_fields)
-              .filter((v) => v !== null && v !== undefined)
-              .join(' ')
-          : '';
-        const baseText = `${ticket.subject || ''} ${ticket.description_text || ticket.description || ''} ${cfText}`;
-        if (orderRegex.test(baseText)) {
-          return true;
-        }
-        try {
-          const convos = await this.fetchFreshdeskJson<
-            Array<{ private?: boolean; body_text?: string; body?: string }>
-          >(`/tickets/${ticket.id}/conversations`, apiKey);
-          const publicText = (Array.isArray(convos) ? convos : [])
-            .filter((c) => c.private !== true)
-            .map((c) => c.body_text || c.body || '')
-            .join(' ');
-          if (orderRegex.test(publicText)) {
-            return true;
-          }
-        } catch {
-          // Continue checking remaining tickets
-        }
-      }
-      return false;
-    } catch {
-      return false;
     }
   }
 }

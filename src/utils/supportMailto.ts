@@ -64,3 +64,26 @@ export function buildReplyDirectlyMailtoHref(input: {
     bodyLines.join('\n')
   )}`;
 }
+
+export function buildShipmentReviewMailtoHref(input: {
+  supportEmail?: string | null;
+  fallbackMailtoHref?: string;
+  orderNumber: string;
+}): string | null {
+  const recipient = extractSupportRecipient(input.supportEmail, input.fallbackMailtoHref);
+  if (!recipient || !recipient.includes('@')) {
+    return null;
+  }
+
+  const verifiedOrderNumber = input.orderNumber.trim();
+  const subject = `Customer Query Portal | Shipment review | Order ${verifiedOrderNumber}`;
+  const body = [
+    'Hi Jeep Apparel Support,',
+    '',
+    `I checked order ${verifiedOrderNumber} in the Customer Query Portal, but tracking isn’t available. Could you please review the shipment and let me know the next steps?`,
+    '',
+    'Thank you',
+  ].join('\n');
+
+  return `mailto:${recipient}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+}

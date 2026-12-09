@@ -28,12 +28,14 @@ import type {
 import {
   buildFollowUpTicketMailtoHref,
   buildReplyDirectlyMailtoHref,
+  buildShipmentReviewMailtoHref,
 } from '../utils/supportMailto.ts';
 
 interface CustomerOrderViewProps {
   order: CustomerCombinedOrderDTO;
   sessionToken: string;
   onSignOut: () => void;
+  onRetryOrderLoad?: () => Promise<void>;
 }
 
 const RETURNS_PORTAL_URL = 'https://www.jeepapparel.co.za/a/returns';
@@ -176,6 +178,14 @@ function safeHttpsTrackingUrl(url: string | null | undefined): string | null {
   }
 }
 
+function normalizeDisplayContactValue(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('@')) return null;
+  if (/^(unavailable|n\/a|none|null|undefined|-+)$/i.test(trimmed)) return null;
+  return trimmed;
+}
+
 function deriveDeliveryStep(order: CustomerCombinedOrderDTO): 0 | 1 | 2 {
   const shipments = order.parcelNinja.shipments;
   if (shipments.length > 0) {
@@ -220,7 +230,12 @@ const TONE_CLASSES: Record<BannerTone, string> = {
   info: 'bg-[#F3F5F0] border-[#D8DFD0] text-zinc-900',
 };
 
-export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOrderViewProps) {
+export function CustomerOrderView({
+  order,
+  sessionToken,
+  onSignOut,
+  onRetryOrderLoad,
+}: CustomerOrderViewProps) {
   const [selectedIntent, setSelectedIntent] = useState<CustomerQueryIntent | null>(null);
   const [customerNotes, setCustomerNotes] = useState('');
   const [copiedSummary, setCopiedSummary] = useState(false);
@@ -252,6 +267,8 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
   const [feedbackNotes, setFeedbackNotes] = useState('');
   const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [failedShopifyImages, setFailedShopifyImages] = useState<Record<number, boolean>>({});
+  const [retryingOrderLoad, setRetryingOrderLoad] = useState(false);
+  const [retryOrderError, setRetryOrderError] = useState<string | null>(null);
 
   const shipments = order.parcelNinja.shipments;
   const returnsList = order.returnGo.returns;
@@ -262,7 +279,29 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
   const fulfilmentDelay = warehouseNotices.fulfilmentDelay;
   const warehouseUnavailable = warehouseNotices.meta.status === 'unavailable';
 
+  const resolvedCustomerName = normalizeDisplayContactValue(
+    order.customerDetails?.customerName ??
+      order.parcelNinja.customerName ??
+      shopifyOrder?.data?.customerName
+  );
+  const resolvedContactNumber = normalizeDisplayContactValue(
+    order.customerDetails?.contactNumber ??
+      order.parcelNinja.contactNumber ??
+      shopifyOrder?.data?.contactNumber
+  );
+
   const hasCourierException = shipments.some((s) => s.shipmentStatus === 'EXCEPTION');
+  const hasParcelNinjaNoOutbound =
+    order.parcelNinja.meta.status === 'empty' && shipments.length === 0;
+  const hasParcelNinjaException =
+    order.parcelNinja.meta.status === 'available' && hasCourierException;
+  const shouldShowShipmentReviewNote =
+    hasParcelNinjaNoOutbound || hasParcelNinjaException;
+  const shipmentReviewMailtoHref = buildShipmentReviewMailtoHref({
+    supportEmail: order.supportReply.supportEmail,
+    fallbackMailtoHref: order.supportReply.mailtoHref,
+    orderNumber: order.orderNumber,
+  });
   const deliveryStep = deriveDeliveryStep(order);
   const trackableShipments = shipments.filter((s) =>
     Boolean(s.trackingNumber || s.trackingUrl || s.events.length)
@@ -360,6 +399,21 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
       setMissingCheckResult(null);
     } finally {
       setCheckingMissingItem(false);
+    }
+  }
+
+  async function handleRetryOrderItems() {
+    if (!onRetryOrderLoad) return;
+    setRetryingOrderLoad(true);
+    setRetryOrderError(null);
+    try {
+      await onRetryOrderLoad();
+    } catch {
+      setRetryOrderError(
+        'We still could not load your order details right now. Please try again shortly.'
+      );
+    } finally {
+      setRetryingOrderLoad(false);
     }
   }
 
@@ -634,6 +688,9 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
       )[shipments.length - 1];
       const latestEv = latestShip.events[0]?.statusLabel || latestShip.warehouseStage;
 
+      const hasUsableTracking = shipments.some((s) =>
+        Boolean(s.trackingNumber || s.trackingUrl)
+      );
       return {
         tone: allDelivered ? 'ok' : fulfilmentDelay ? 'warn' : 'ok',
         headline: allDelivered
@@ -653,7 +710,9 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
           ? 'Parcel delivery is confirmed. If an item did not arrive in your parcel, return to Order details or select "My item is missing".'
           : deliveryStep === 1
             ? 'Your parcel is moving through the courier network. Select TRACK DELIVERY above for courier tracking updates.'
-            : 'Our warehouse is preparing your parcel for courier collection.',
+            : hasUsableTracking
+              ? 'Our warehouse is preparing your parcel for courier collection.'
+              : 'Tracking isn’t available yet.',
         needsCloserLook: deliveryUnavailable || missingItemNotices.length > 0 || Boolean(fulfilmentDelay),
         closerLookReason:
           missingItemNotices.length > 0
@@ -664,42 +723,39 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
       };
     }
 
-    if (!deliveryUnavailable && order.parcelNinja.channelIdNotFound) {
+    if (deliveryUnavailable) {
       return {
-        tone: 'danger',
-        headline: 'Order status: EXCEPTION',
-        latestUpdate: 'EXCEPTION — Channel ID not found in warehouse dispatch',
-        lastUpdated:
-          order.parcelNinja.meta.lastUpdatedAt || order.orderSummary.meta.lastUpdatedAt,
+        tone: 'warn',
+        headline: orderSummaryData
+          ? FULFILLMENT_LABELS[orderSummaryData.fulfillmentStatus]
+          : 'Tracking temporarily unavailable',
+        latestUpdate: 'Courier tracking is temporarily unavailable',
+        lastUpdated: order.orderSummary.meta.lastUpdatedAt || order.parcelNinja.meta.lastUpdatedAt,
         steps: ['Order confirmed', 'Shipped', 'Delivered'],
-        currentStep: 0,
+        currentStep: deliveryStep,
         issueStep: true,
         nextText:
-          'This order did not generate an outbound shipment in ParcelNinja and is in EXCEPTION status (for example, stock unavailable). Please reach out to our support team for assistance.',
+          'We could not load live courier tracking right now. Please try again shortly or reply to your support email.',
         needsCloserLook: true,
-        closerLookReason: 'Order channel ID not found in ParcelNinja (status: EXCEPTION).',
+        closerLookReason: 'Live courier tracking could not be retrieved right now.',
       };
     }
 
     return {
-      tone: deliveryUnavailable ? 'warn' : 'info',
-      headline: orderSummaryData
-        ? FULFILLMENT_LABELS[orderSummaryData.fulfillmentStatus]
-        : 'Preparing your order',
-      latestUpdate: deliveryUnavailable
-        ? 'Courier tracking is temporarily unavailable'
-        : 'Awaiting courier dispatch',
-      lastUpdated: order.orderSummary.meta.lastUpdatedAt || order.parcelNinja.meta.lastUpdatedAt,
-      steps: ['Order confirmed', 'Shipped', 'Delivered'],
-      currentStep: deliveryStep,
-      issueStep: deliveryUnavailable,
-      nextText: deliveryUnavailable
-        ? 'We could not load live courier tracking right now. Please try again shortly or reply to your support email.'
-        : 'Tracking will appear here once handed over to the courier.',
-      needsCloserLook: deliveryUnavailable,
-      closerLookReason: deliveryUnavailable
-        ? 'Live courier tracking could not be retrieved right now.'
-        : null,
+      tone: fulfilmentDelay ? 'warn' : 'info',
+      headline: 'Tracking isn’t available yet.',
+      latestUpdate: 'Tracking isn’t available yet.',
+      lastUpdated:
+        order.parcelNinja.meta.lastUpdatedAt ||
+        order.shopifyOrder?.meta.lastUpdatedAt ||
+        order.orderSummary.meta.lastUpdatedAt,
+      steps: null,
+      currentStep: 0,
+      issueStep: false,
+      nextText:
+        'Your order items are listed above. Tracking isn’t available yet. If you have questions about your order, please reach out to our support team.',
+      needsCloserLook: Boolean(fulfilmentDelay),
+      closerLookReason: fulfilmentDelay ? fulfilmentDelay.summary : null,
     };
   }
 
@@ -708,9 +764,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
       `Order number: ${order.orderNumber}`,
       `Topic: ${activeOption?.label || 'Order enquiry'}`,
       reason ? `Issue details: ${reason}` : null,
-      order.parcelNinja.channelIdNotFound
-        ? 'Warehouse status: EXCEPTION (channel ID not found in ParcelNinja)'
-        : null,
+      shipments.length === 0 ? 'Tracking status: Tracking isn’t available yet.' : null,
       missingItemNotices.length > 0
         ? `Missing item notice(s): ${missingItemNotices
             .map((m) => `${m.quantity !== null ? `${m.quantity} x ` : ''}${m.sku} (${m.shipmentReference})`)
@@ -958,44 +1012,83 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
     );
   }
 
+  function renderShipmentReviewNote() {
+    return (
+      <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-1.5">
+        <div className="flex items-start gap-2 leading-relaxed">
+          <Truck className="w-4 h-4 shrink-0 text-amber-800 mt-0.5" aria-hidden="true" />
+          <span>
+            There may be an exception affecting your shipment. Please{' '}
+            {shipmentReviewMailtoHref ? (
+              <a
+                href={shipmentReviewMailtoHref}
+                className="font-semibold text-[#3B4D2B] underline underline-offset-2 hover:text-[#2C3B20]"
+              >
+                contact our dedicated support team
+              </a>
+            ) : (
+              <span className="font-semibold">contact our dedicated support team</span>
+            )}{' '}
+            so we can review your order and let you know the next steps.
+          </span>
+        </div>
+        {!shipmentReviewMailtoHref && (
+          <div className="pl-6 font-medium text-amber-900">
+            Support email inbox is not configured for this portal yet.
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderShipmentUnavailableNote() {
+    return (
+      <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-1.5">
+        <div className="flex items-start gap-2 leading-relaxed">
+          <Truck className="w-4 h-4 shrink-0 text-amber-800 mt-0.5" aria-hidden="true" />
+          <span>
+            We couldn’t retrieve your shipment status. Please{' '}
+            {shipmentReviewMailtoHref ? (
+              <a
+                href={shipmentReviewMailtoHref}
+                className="font-semibold text-[#3B4D2B] underline underline-offset-2 hover:text-[#2C3B20]"
+              >
+                contact our dedicated support team
+              </a>
+            ) : (
+              <span className="font-semibold">contact our dedicated support team</span>
+            )}{' '}
+            so we can check it for you.
+          </span>
+        </div>
+        {!shipmentReviewMailtoHref && (
+          <div className="pl-6 font-medium text-amber-900">
+            Support email inbox is not configured for this portal yet.
+          </div>
+        )}
+      </div>
+    );
+  }
+
   function renderShipmentCards() {
     if (order.parcelNinja.meta.status === 'unavailable') {
-      return (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
-          Shipment tracking is temporarily unavailable right now.
-        </div>
-      );
+      return renderShipmentUnavailableNote();
+    }
+    if (hasParcelNinjaNoOutbound) {
+      return renderShipmentReviewNote();
     }
     if (shipments.length === 0) {
-      if (order.parcelNinja.channelIdNotFound) {
-        return (
-          <div className="rounded-xl border border-red-200 bg-red-50 p-4 space-y-2 text-xs text-red-950">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-bold uppercase tracking-wide inline-flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                Warehouse status
-              </span>
-              <span className="inline-block rounded-md border border-red-300 bg-white px-2.5 py-0.5 font-mono font-bold text-red-800">
-                EXCEPTION
-              </span>
-            </div>
-            <p className="leading-relaxed">
-              No outbound shipment was found for this order’s channel ID in ParcelNinja. This
-              indicates the order is in <strong>EXCEPTION</strong> status (for example, stock
-              unavailable). Please reach out to our support team for assistance.
-            </p>
-          </div>
-        );
-      }
       return (
-        <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 text-xs text-zinc-600">
-          No warehouse shipments found for this order yet.
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 flex items-center gap-2">
+          <Truck className="w-4 h-4 shrink-0 text-amber-800" />
+          <span>Tracking isn’t available yet.</span>
         </div>
       );
     }
 
     return (
       <div className="space-y-3">
+        {hasParcelNinjaException && renderShipmentReviewNote()}
         {shipments.map((shipment) => {
           const displayStage =
             shipment.shipmentStatus === 'EXCEPTION'
@@ -1040,45 +1133,8 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                 </div>
               </div>
 
-              {shipment.items.length > 0 && (
-                <ul className="divide-y divide-[#DCE2D4]/80 border-t border-[#DCE2D4]/80 pt-1.5 space-y-1">
-                  {shipment.items.map((item, idx) => {
-                    const matchedMissing = findMissingNoticeForShipmentItem(
-                      shipment.shipmentReference,
-                      item.sku,
-                      item.shortSku
-                    );
-                    return (
-                      <li
-                        key={`${shipment.shipmentReference}-${item.sku}-${idx}`}
-                        className={
-                          matchedMissing
-                            ? 'rounded-lg border-2 border-amber-400 bg-amber-50 px-3 py-2.5 flex items-start justify-between gap-3 text-xs'
-                            : 'py-2 flex items-start justify-between gap-3 text-xs'
-                        }
-                      >
-                        <div className="min-w-0">
-                          {matchedMissing && (
-                            <div className="inline-flex items-center gap-1 rounded bg-amber-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-950 mb-1">
-                              <AlertTriangle className="w-3 h-3 shrink-0" />
-                              Missing item noted
-                              {matchedMissing.quantity !== null
-                                ? ` (${matchedMissing.quantity} short-shipped)`
-                                : ''}
-                            </div>
-                          )}
-                          <div className="font-semibold text-zinc-900 leading-snug">{item.title}</div>
-                          <div className="text-zinc-600 mt-0.5 font-mono">
-                            {formatDisplaySku(item.sku, item.shortSku)}
-                          </div>
-                        </div>
-                        <span className="font-mono font-semibold text-zinc-800 shrink-0">
-                          Qty {item.quantity}
-                        </span>
-                      </li>
-                    );
-                  })}
-                </ul>
+              {!shipment.trackingNumber && !shipment.trackingUrl && (
+                <div className="text-xs text-zinc-600">Tracking isn’t available yet.</div>
               )}
             </div>
           );
@@ -1091,20 +1147,49 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
     const products = shopifyOrder?.data?.products || [];
     const createdAt = shopifyOrder?.data?.createdAt || null;
     const hasNextPage = Boolean(shopifyOrder?.data?.hasNextPage);
+    const isUnavailable = shopifyOrder?.meta.status === 'unavailable';
     const unavailableMessage =
       shopifyOrder?.meta.statusMessage || 'Product details are unavailable for this order.';
+
+    if (products.length === 0 && !isUnavailable && !createdAt) {
+      return null;
+    }
 
     return (
       <div className="rounded-2xl border border-zinc-200 bg-white overflow-hidden">
         <div className="px-4 py-3 flex items-center gap-2.5 text-sm font-medium text-zinc-800">
           <Calendar className="w-4 h-4 text-zinc-600 shrink-0" aria-hidden="true" />
-          <span>{formatShopifyOrderDateSast(createdAt)}</span>
+          <span>
+            {isUnavailable && !createdAt
+              ? 'Order items temporarily unavailable'
+              : formatShopifyOrderDateSast(createdAt)}
+          </span>
         </div>
 
         <div className="border-t border-zinc-200/80" />
 
         {products.length === 0 ? (
-          <div className="px-4 py-3 text-xs text-zinc-600">{unavailableMessage}</div>
+          isUnavailable ? (
+            <div className="px-4 py-3.5 space-y-2.5 bg-amber-50/70">
+              <div className="text-xs font-medium text-amber-950">
+                {retryOrderError ||
+                  shopifyOrder?.meta.statusMessage ||
+                  'We could not load the items for this order right now.'}
+              </div>
+              {onRetryOrderLoad && (
+                <button
+                  type="button"
+                  disabled={retryingOrderLoad}
+                  onClick={handleRetryOrderItems}
+                  className="inline-flex items-center justify-center min-h-[36px] rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-100 disabled:opacity-60 transition-colors"
+                >
+                  {retryingOrderLoad ? 'Retrying...' : 'Try loading items again'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="px-4 py-3 text-xs text-zinc-600">{unavailableMessage}</div>
+          )
         ) : (
           <div className="divide-y divide-zinc-100">
             {products.map((product, idx) => {
@@ -1485,33 +1570,46 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                     Order Date:{' '}
                     <span className="font-mono font-medium text-zinc-800 tabular-nums">
                       {formatOrderDateSast(
-                        order.parcelNinja.orderCreatedAtIso || orderSummaryData?.createdAt || null
+                        order.parcelNinja.orderCreatedAtIso ||
+                          order.shopifyOrder?.data?.createdAt ||
+                          orderSummaryData?.createdAt ||
+                          null
                       )}
                     </span>
                   </div>
                 </div>
               </div>
 
-              <div className="rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  <User className="w-3.5 h-3.5 text-[#3B4D2B] shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-zinc-500">Customer name</div>
-                    <div className="font-semibold text-zinc-900 truncate">
-                      {order.parcelNinja.customerName || 'Unavailable'}
+              {(resolvedCustomerName || resolvedContactNumber) && (
+                <div
+                  className={`rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-3 grid grid-cols-1 ${
+                    resolvedCustomerName && resolvedContactNumber ? 'sm:grid-cols-2' : ''
+                  } gap-2.5 text-xs`}
+                >
+                  {resolvedCustomerName && (
+                    <div className="flex items-center gap-2 min-w-0">
+                      <User className="w-3.5 h-3.5 text-[#3B4D2B] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-zinc-500">Customer name</div>
+                        <div className="font-semibold text-zinc-900 truncate">
+                          {resolvedCustomerName}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 min-w-0">
-                  <Phone className="w-3.5 h-3.5 text-[#3B4D2B] shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-zinc-500">Contact number</div>
-                    <div className="font-semibold font-mono text-zinc-900 truncate">
-                      {order.parcelNinja.contactNumber || 'Unavailable'}
+                  )}
+                  {resolvedContactNumber && (
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Phone className="w-3.5 h-3.5 text-[#3B4D2B] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-zinc-500">Contact number</div>
+                        <div className="font-semibold font-mono text-zinc-900 truncate">
+                          {resolvedContactNumber}
+                        </div>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
-              </div>
+              )}
 
               {renderShopifyOrderCard()}
               {renderShipmentCards()}
@@ -1783,6 +1881,13 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                 ))}
               </div>
             )}
+
+          {selectedIntent === 'track_delivery' &&
+            shouldShowShipmentReviewNote &&
+            renderShipmentReviewNote()}
+          {selectedIntent === 'track_delivery' &&
+            order.parcelNinja.meta.status === 'unavailable' &&
+            renderShipmentUnavailableNote()}
 
           <div className="rounded-xl border border-zinc-200 bg-white p-4">
             <h2 className="text-sm font-bold text-zinc-900">What happens next?</h2>
@@ -2163,7 +2268,7 @@ export function CustomerOrderView({ order, sessionToken, onSignOut }: CustomerOr
                     </a>
                   ) : (
                     <span className="font-mono text-zinc-900">
-                      {trackingModalShipment.trackingNumber || 'Tracking not available yet.'}
+                      {trackingModalShipment.trackingNumber || 'Tracking isn’t available yet.'}
                     </span>
                   )}
                 </div>

@@ -148,6 +148,29 @@ export default function App() {
     setLookupError(null);
   }
 
+  async function handleRetryOrderLoad() {
+    if (!sessionToken || !verifiedOrder) {
+      throw new Error('Order session is not active.');
+    }
+    const res = await fetch(
+      `/api/orders/${encodeURIComponent(verifiedOrder.orderNumber)}`,
+      {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      }
+    );
+    if (res.status === 401) {
+      setSessionToken(null);
+      setVerifiedOrder(null);
+      setLookupError('Your order viewing session has expired. Please re-enter your order details.');
+      return;
+    }
+    if (!res.ok) {
+      throw new Error('We could not reload your order items right now.');
+    }
+    const refreshed = (await res.json()) as CustomerCombinedOrderDTO;
+    setVerifiedOrder(refreshed);
+  }
+
   function buildPreloadedSupportMailto(): string {
     const recipient = extractSupportRecipientEmail(readinessReport?.supportMailtoHref);
     const trimmedEmail = emailInput.trim();
@@ -264,6 +287,7 @@ export default function App() {
               order={verifiedOrder}
               sessionToken={sessionToken}
               onSignOut={handleCloseOrderSession}
+              onRetryOrderLoad={handleRetryOrderLoad}
             />
           ) : (
             <div

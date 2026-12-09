@@ -78,6 +78,8 @@ export interface CustomerShopifyOrderSectionDTO {
   data: {
     orderName: string;
     createdAt: string | null;
+    customerName?: string | null;
+    contactNumber?: string | null;
     products: CustomerShopifyProductDTO[];
     hasNextPage: boolean;
   } | null;
@@ -223,6 +225,10 @@ export interface CustomerCombinedOrderDTO {
   orderNumber: string;
   demoMode: boolean;
   demoNotice: string | null;
+  customerDetails?: {
+    customerName: string | null;
+    contactNumber: string | null;
+  };
   supportReply: CustomerSupportReplyDTO;
   orderSummary: CustomerOrderSummarySectionDTO;
   shopifyOrder?: CustomerShopifyOrderSectionDTO;
@@ -259,6 +265,7 @@ export interface ReadinessCheckItem {
     | 'rate_limiting'
     | 'returngo'
     | 'parcelninja'
+    | 'shopify'
     | 'warehouse_notices'
     | 'freshdesk'
     | 'network';
@@ -288,5 +295,6 @@ export interface CustomerPortalReadinessReport {
   liveProbe?: {
     parcelNinja?: Record<string, unknown>;
     returnGo?: Record<string, unknown>;
+    shopifyMcp?: Record<string, unknown>;
   };
 }

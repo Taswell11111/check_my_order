@@ -17,7 +17,23 @@ import type { CustomerOrderProvider } from './orderProvider.ts';
 import { MockParcelNinjaProvider, type ParcelNinjaProvider } from './parcelNinjaProvider.ts';
 import { MockReturnGoProvider, type ReturnGoProvider } from './returnGoProvider.ts';
 import type { OrderSectionCache } from './sectionCache.ts';
-import type { ShopifyMcpOrderProvider } from './shopifyMcpProvider.ts';
+import type {
+  ShopifyMcpOrderProvider,
+  ShopifyOrderContactResult,
+} from './shopifyMcpProvider.ts';
+
+function normalizeContactValue(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('@') ||
+    /^(unavailable|n\/a|none|null|undefined|-+)$/i.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 export type SimulatedSourceOutage =
   | 'orderSummary'
@@ -210,6 +226,40 @@ export class OrderAggregationService {
         },
         data: null,
       };
+    }
+  }
+
+  private async resolveShopifyContactSection(
+    session: VerifiedCustomerSession
+  ): Promise<ShopifyOrderContactResult> {
+    const orderNumber = session.orderNumber;
+    const isDemo = this.config.parcelNinjaRequestedMode !== 'live';
+
+    if (
+      !this.shopifyMcpProvider ||
+      typeof this.shopifyMcpProvider.getOrderContactForVerifiedOrder !== 'function' ||
+      (isDemo && orderNumber.toUpperCase().startsWith('#JA-'))
+    ) {
+      return { ok: false, customerName: null, contactNumber: null };
+    }
+
+    const fresh = this.cache.getFresh<ShopifyOrderContactResult>(
+      session,
+      orderNumber,
+      'shopifyContact'
+    );
+    if (fresh) {
+      return fresh.payload;
+    }
+
+    try {
+      const result = await this.shopifyMcpProvider.getOrderContactForVerifiedOrder(orderNumber);
+      if (result.ok) {
+        this.cache.set(session, orderNumber, 'shopifyContact', result);
+      }
+      return result;
+    } catch {
+      return { ok: false, customerName: null, contactNumber: null };
     }
   }
 
@@ -531,6 +581,7 @@ export class OrderAggregationService {
     if (
       orderSummary.meta.status !== 'available' &&
       shopifyOrder.meta.status !== 'available' &&
+      shopifyOrder.meta.status !== 'unavailable' &&
       parcelNinja.shipments.length === 0 &&
       returnGo.returns.length === 0 &&
       parcelNinja.meta.status !== 'available' &&
@@ -569,6 +620,26 @@ export class OrderAggregationService {
       parcelNinja.meta.demoMode ||
       returnGo.meta.demoMode;
 
+    const pnName = normalizeContactValue(parcelNinja.customerName);
+    const pnPhone = normalizeContactValue(parcelNinja.contactNumber);
+    const shopifyContact =
+      !pnName || !pnPhone
+        ? await this.resolveShopifyContactSection(session)
+        : { ok: true, customerName: null, contactNumber: null };
+
+    const customerDetails = {
+      customerName:
+        pnName ||
+        normalizeContactValue(shopifyContact.customerName) ||
+        normalizeContactValue(shopifyOrder.data?.customerName) ||
+        null,
+      contactNumber:
+        pnPhone ||
+        normalizeContactValue(shopifyContact.contactNumber) ||
+        normalizeContactValue(shopifyOrder.data?.contactNumber) ||
+        null,
+    };
+
     return {
       ok: true,
       order: {
@@ -577,6 +648,7 @@ export class OrderAggregationService {
         demoNotice: anyDemo
           ? 'Demo data active for unconfigured sources.'
           : null,
+        customerDetails,
         supportReply,
         orderSummary,
         shopifyOrder,

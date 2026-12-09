@@ -7,6 +7,8 @@ export interface SecretManagerStatus {
   parcelNinjaSecretReady: boolean;
   freshdeskSecretReady: boolean;
   shopifyMcpSecretReady: boolean;
+  shopifyMcpVerifySecretReady: boolean;
+  shopifyMcpContactSecretReady: boolean;
 }
 
 /**
@@ -30,6 +32,14 @@ export class SecretManagerService {
 
   public async getShopifyMcpKey(): Promise<string | null> {
     return process.env.JEEP_SHOPIFY_MCP_KEY?.trim() || null;
+  }
+
+  public async getShopifyMcpVerifyKey(): Promise<string | null> {
+    return process.env.JEEP_SHOPIFY_MCP_VERIFY_KEY?.trim() || null;
+  }
+
+  public async getShopifyMcpContactKey(): Promise<string | null> {
+    return process.env.JEEP_SHOPIFY_MCP_CONTACT_KEY?.trim() || null;
   }
 
   public async getParcelNinjaCredentials(): Promise<{
@@ -58,6 +68,8 @@ export class SecretManagerService {
       ),
       freshdeskSecretReady: Boolean(process.env.FRESHDESK_API_KEY?.trim()),
       shopifyMcpSecretReady: Boolean(process.env.JEEP_SHOPIFY_MCP_KEY?.trim()),
+      shopifyMcpVerifySecretReady: Boolean(process.env.JEEP_SHOPIFY_MCP_VERIFY_KEY?.trim()),
+      shopifyMcpContactSecretReady: Boolean(process.env.JEEP_SHOPIFY_MCP_CONTACT_KEY?.trim()),
     };
   }
 }

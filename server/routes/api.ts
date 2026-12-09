@@ -1,5 +1,6 @@
 import express, { type Request, type Response, type Router } from 'express';
 import type {
+  CustomerParcelNinjaSectionDTO,
   CustomerPortalReadinessReport,
   ReadinessCheckItem,
   ViewOrderResponseDTO,
@@ -39,6 +40,7 @@ import { OrderSectionCache } from '../services/sectionCache.ts';
 import { SecretManagerService } from '../services/secretManager.ts';
 import {
   LiveShopifyMcpProvider,
+  normalizeShopifyOrderName,
   type ShopifyMcpOrderProvider,
 } from '../services/shopifyMcpProvider.ts';
 
@@ -58,6 +60,30 @@ const VALID_SIMULATED_OUTAGES = new Set<SimulatedSourceOutage>([
 
 function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+const VERIFICATION_FLOOR_MS_DEFAULT = 1200;
+
+function verificationFloorMs(): number {
+  const rawStr = process.env.VERIFICATION_FLOOR_MS?.trim();
+  if (!rawStr) {
+    return VERIFICATION_FLOOR_MS_DEFAULT;
+  }
+  const raw = Number(rawStr);
+  return Number.isFinite(raw) && raw >= 0 ? raw : VERIFICATION_FLOOR_MS_DEFAULT;
+}
+
+/**
+ * Pads failed lookups to a fixed latency floor so that response time does not
+ * reveal whether an order number exists upstream. Mitigation, not a cure:
+ * the floor must sit above p99 of the real verification path.
+ */
+async function enforceVerificationFloor(startedAt: number): Promise<void> {
+  const jitter = Math.floor(Math.random() * 150);
+  const remaining = verificationFloorMs() + jitter - (Date.now() - startedAt);
+  if (remaining > 0) {
+    await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
 }
 
 export interface PortalServices {
@@ -157,6 +183,7 @@ export function createApiRouter(services: PortalServices): Router {
     config,
     secretManager,
     orderProvider,
+    shopifyMcpProvider,
     parcelNinjaProvider,
     warehouseNoticeProvider,
     aggregator,
@@ -222,6 +249,7 @@ export function createApiRouter(services: PortalServices): Router {
    * direct ParcelNinja outbound `deliveryInfo.email` across ALL shipments for the order.
    */
   router.post('/orders/view', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
     res.setHeader('Cache-Control', 'no-store');
 
     const clientIp = getClientIp(req);
@@ -258,14 +286,14 @@ export function createApiRouter(services: PortalServices): Router {
       return;
     }
 
+    let resolvedOrderNumber = '';
+    let resolvedEmail = '';
+    let resolvedSection: CustomerParcelNinjaSectionDTO | undefined;
+
     const verification = await parcelNinjaProvider.verifyAndGetShipmentsForOrder(
       orderNumber,
       email
     );
-
-    let resolvedOrderNumber = '';
-    let resolvedEmail = '';
-    let resolvedSection;
 
     if (verification.ok) {
       resolvedOrderNumber = verification.orderNumber;
@@ -280,39 +308,73 @@ export function createApiRouter(services: PortalServices): Router {
         return;
       }
 
-      if (verification.reason === 'CHANNEL_ID_NOT_FOUND') {
-        const verifiedViaFreshdesk =
-          await services.freshdeskNoticeProvider.verifyOrderOwnershipViaFreshdesk({
-            orderNumber,
-            email,
-          });
-        if (verifiedViaFreshdesk) {
-          resolvedOrderNumber = orderNumber.trim().toUpperCase().replace(/^#/, '');
-          resolvedEmail = email.trim().toLowerCase();
-          resolvedSection = {
-            meta: {
-              sourceName: 'ParcelNinja' as const,
-              status: 'empty' as const,
-              lastUpdatedAt: new Date().toISOString(),
-              servedFromCache: false,
-              statusMessage:
-                'EXCEPTION: Order channel ID not found in ParcelNinja outbound dispatch.',
-              demoMode: config.parcelNinjaRequestedMode !== 'live',
-            },
-            channelIdNotFound: true,
-            shipments: [],
-          };
-        }
-      }
+      const eligibleForShopifyFallback =
+        (verification.reason === 'CHANNEL_ID_NOT_FOUND' ||
+          verification.reason === 'VERIFICATION_ABSENT') &&
+        config.enableShopifyVerificationFallback;
 
-      if (!resolvedSection) {
-        // NOT_MATCHED, VERIFICATION_ABSENT, EMAIL_CONFLICT, or unverified CHANNEL_ID_NOT_FOUND
-        // all return the exact generic message without disclosing whether the order exists.
+      if (!eligibleForShopifyFallback) {
+        // NOT_MATCHED, EMAIL_CONFLICT, or fallback disabled -> same generic 401
+        await enforceVerificationFloor(startedAt);
         res.status(401).json({
           code: 'VERIFICATION_FAILED',
           error: GENERIC_VERIFICATION_ERROR,
         });
         return;
+      }
+
+      const verifyKey = await secretManager.getShopifyMcpVerifyKey();
+      if (
+        !verifyKey ||
+        typeof shopifyMcpProvider.verifyOrderEmailViaCandidate !== 'function'
+      ) {
+        // Verifier secret not accessible -> leave fallback disabled & fail closed
+        await enforceVerificationFloor(startedAt);
+        res.status(401).json({
+          code: 'VERIFICATION_FAILED',
+          error: GENERIC_VERIFICATION_ERROR,
+        });
+        return;
+      }
+
+      const shopifyVerify = await shopifyMcpProvider.verifyOrderEmailViaCandidate(
+        orderNumber,
+        email
+      );
+
+      if (!shopifyVerify.matched) {
+        if (shopifyVerify.reason === 'NOT_MATCHED') {
+          await enforceVerificationFloor(startedAt);
+          res.status(401).json({
+            code: 'VERIFICATION_FAILED',
+            error: GENERIC_VERIFICATION_ERROR,
+          });
+          return;
+        }
+
+        // Tool error (VERIFICATION_UNAVAILABLE), HTTP/JSON-RPC error, timeout, or unexpected response
+        res.status(503).json({
+          code: 'LOOKUP_UNAVAILABLE',
+          error: GENERIC_TEMPORARY_ERROR,
+        });
+        return;
+      }
+
+      resolvedOrderNumber = normalizeShopifyOrderName(orderNumber);
+      resolvedEmail = email.trim().toLowerCase();
+      if (verification.reason === 'CHANNEL_ID_NOT_FOUND') {
+        resolvedSection = {
+          meta: {
+            sourceName: 'ParcelNinja',
+            status: 'empty',
+            lastUpdatedAt: new Date().toISOString(),
+            servedFromCache: false,
+            statusMessage: 'Tracking isn’t available yet.',
+            demoMode: false,
+          },
+          channelIdNotFound: true,
+          shipments: [],
+        };
       }
     }
 
@@ -321,9 +383,10 @@ export function createApiRouter(services: PortalServices): Router {
       resolvedEmail
     );
 
-    const combinedOutcome = await aggregator.getCombinedVerifiedOrder(session, {
-      preloadedParcelNinja: resolvedSection,
-    });
+    const combinedOutcome = await aggregator.getCombinedVerifiedOrder(
+      session,
+      resolvedSection ? { preloadedParcelNinja: resolvedSection } : undefined
+    );
 
     if (!combinedOutcome.ok) {
       res.status(combinedOutcome.status).json({
@@ -498,6 +561,51 @@ export function createApiRouter(services: PortalServices): Router {
           : 'Optional: FRESHDESK_API_KEY not configured.',
         requiredForLive: false,
       },
+      {
+        id: 'shopify-mcp-readonly',
+        category: 'shopify',
+        label: `Shopify MCP read-only order lookup (${config.shopifyMcpUrl})`,
+        status: gsmStatus.shopifyMcpSecretReady ? 'configured' : 'missing',
+        detail: gsmStatus.shopifyMcpSecretReady
+          ? 'JEEP_SHOPIFY_MCP_KEY configured server-side.'
+          : 'Optional: JEEP_SHOPIFY_MCP_KEY not configured.',
+        requiredForLive: false,
+      },
+      {
+        id: 'shopify-verification-fallback',
+        category: 'shopify',
+        label: 'Shopify verification fallback (Phase 1 Preview)',
+        status:
+          config.enableShopifyVerificationFallback && gsmStatus.shopifyMcpVerifySecretReady
+            ? 'configured'
+            : 'missing',
+        detail: !config.enableShopifyVerificationFallback
+          ? gsmStatus.shopifyMcpVerifySecretReady
+            ? 'Disabled (ENABLE_SHOPIFY_VERIFICATION_FALLBACK is false; JEEP_SHOPIFY_MCP_VERIFY_KEY is present).'
+            : 'Disabled (ENABLE_SHOPIFY_VERIFICATION_FALLBACK is false; JEEP_SHOPIFY_MCP_VERIFY_KEY is not set in runtime).'
+          : gsmStatus.shopifyMcpVerifySecretReady
+            ? 'Enabled server-side with JEEP_SHOPIFY_MCP_VERIFY_KEY configured.'
+            : 'Blocker: ENABLE_SHOPIFY_VERIFICATION_FALLBACK is true, but JEEP_SHOPIFY_MCP_VERIFY_KEY is unavailable.',
+        requiredForLive: false,
+      },
+      {
+        id: 'shopify-order-contact',
+        category: 'shopify',
+        label: 'Staged Shopify order contact lookup (get_order_contact)',
+        status:
+          config.shopifyMcpContactUrl && gsmStatus.shopifyMcpContactSecretReady
+            ? 'configured'
+            : 'missing',
+        detail:
+          config.shopifyMcpContactUrl && gsmStatus.shopifyMcpContactSecretReady
+            ? 'JEEP_SHOPIFY_MCP_CONTACT_URL and JEEP_SHOPIFY_MCP_CONTACT_KEY configured server-side.'
+            : !config.shopifyMcpContactUrl && !gsmStatus.shopifyMcpContactSecretReady
+              ? 'Missing server-side Preview configuration: set JEEP_SHOPIFY_MCP_CONTACT_URL and JEEP_SHOPIFY_MCP_CONTACT_KEY.'
+              : !config.shopifyMcpContactUrl
+                ? 'Missing server-side Preview configuration: set JEEP_SHOPIFY_MCP_CONTACT_URL.'
+                : 'Missing server-side Preview configuration: set JEEP_SHOPIFY_MCP_CONTACT_KEY.',
+        requiredForLive: false,
+      },
     ];
 
     const missingSummary = checks
@@ -511,19 +619,24 @@ export function createApiRouter(services: PortalServices): Router {
 
     let liveProbe: CustomerPortalReadinessReport['liveProbe'];
     if (req.query.probe === '1') {
-      const pnProbe =
+      const [pnProbe, rgProbe, shopifyProbe] = await Promise.all([
         'probeConnectivity' in services.parcelNinjaProvider &&
         typeof services.parcelNinjaProvider.probeConnectivity === 'function'
-          ? await services.parcelNinjaProvider.probeConnectivity()
-          : undefined;
-      const rgProbe =
+          ? services.parcelNinjaProvider.probeConnectivity()
+          : Promise.resolve(undefined),
         'probeConnectivity' in services.returnGoProvider &&
         typeof services.returnGoProvider.probeConnectivity === 'function'
-          ? await services.returnGoProvider.probeConnectivity()
-          : undefined;
+          ? services.returnGoProvider.probeConnectivity()
+          : Promise.resolve(undefined),
+        'probeConnectivity' in services.shopifyMcpProvider &&
+        typeof services.shopifyMcpProvider.probeConnectivity === 'function'
+          ? services.shopifyMcpProvider.probeConnectivity('J23623')
+          : Promise.resolve(undefined),
+      ]);
       liveProbe = {
         parcelNinja: pnProbe,
         returnGo: rgProbe,
+        shopifyMcp: shopifyProbe,
       };
     }
 

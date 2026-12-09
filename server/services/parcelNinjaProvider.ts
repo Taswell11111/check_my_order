@@ -381,7 +381,7 @@ export class MockParcelNinjaProvider implements ParcelNinjaProvider {
           status: 'empty',
           lastUpdatedAt: new Date().toISOString(),
           servedFromCache: false,
-          statusMessage: 'EXCEPTION: Order channel ID not found in ParcelNinja outbound dispatch.',
+          statusMessage: 'Tracking isn’t available yet.',
           demoMode: true,
         },
         channelIdNotFound: true,
@@ -883,22 +883,26 @@ export class LiveParcelNinjaProvider implements ParcelNinjaProvider {
         return { ok: false, reason: 'CHANNEL_ID_NOT_FOUND' };
       }
 
-      // Check direct deliveryInfo.email on EVERY outbound for this order (fail closed on absent or conflicting email)
+      // Check direct deliveryInfo.email on EVERY outbound for this order.
+      // Evaluate explicit non-empty email conflicts/mismatches BEFORE checking missing emails
+      // so a wrong email on a split order never triggers fallback verification.
       const normalizedDetailEmails = details.map(({ detail }) =>
         (detail.deliveryInfo?.email || '').trim().toLowerCase()
       );
+      const distinctNonEmptyEmails = Array.from(
+        new Set(normalizedDetailEmails.filter(Boolean))
+      );
 
-      if (normalizedDetailEmails.some((em) => !em)) {
-        return { ok: false, reason: 'VERIFICATION_ABSENT' };
-      }
-
-      const distinctEmails = Array.from(new Set(normalizedDetailEmails));
-      if (distinctEmails.length > 1) {
+      if (distinctNonEmptyEmails.length > 1) {
         return { ok: false, reason: 'EMAIL_CONFLICT' };
       }
 
-      if (distinctEmails[0] !== targetEmail) {
+      if (distinctNonEmptyEmails.length === 1 && distinctNonEmptyEmails[0] !== targetEmail) {
         return { ok: false, reason: 'NOT_MATCHED' };
+      }
+
+      if (normalizedDetailEmails.some((em) => !em)) {
+        return { ok: false, reason: 'VERIFICATION_ABSENT' };
       }
 
       const shipments = await this.mapDetailsToShipments(details, authHeader, creds.storeId);
@@ -920,7 +924,7 @@ export class LiveParcelNinjaProvider implements ParcelNinjaProvider {
       return {
         ok: true,
         orderNumber: targetOrder,
-        verifiedEmail: distinctEmails[0],
+        verifiedEmail: distinctNonEmptyEmails[0],
         section: {
           meta: {
             sourceName: 'ParcelNinja',
@@ -969,7 +973,7 @@ export class LiveParcelNinjaProvider implements ParcelNinjaProvider {
           status: 'empty',
           lastUpdatedAt: new Date().toISOString(),
           servedFromCache: false,
-          statusMessage: 'EXCEPTION: Order channel ID not found in ParcelNinja outbound dispatch.',
+          statusMessage: 'Tracking isn’t available yet.',
           demoMode: false,
         },
         channelIdNotFound: true,
